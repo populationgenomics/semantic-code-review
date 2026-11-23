@@ -36,7 +36,8 @@ def pr(
     number: int = typer.Argument(
         None,
         help=(
-            "PR number. Omit to enumerate open PRs requesting your review; "
+            "PR number, or a GitHub stack number to pick one of the stack's open PRs. "
+            "Omit to enumerate open PRs requesting your review; "
             "if exactly one matches it's used, otherwise a picker prompts."
         ),
     ),

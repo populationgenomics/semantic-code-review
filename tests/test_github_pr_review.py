@@ -161,6 +161,66 @@ def test_list_review_requested_prs_parses_json(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
+# fetch_stack
+# ---------------------------------------------------------------------------
+
+
+def _stack_pr(number: int, base: str, head: str, *, state: str = "open", merged_at: str | None = None) -> dict:
+    return {
+        "number": number,
+        "title": f"PR {number}",
+        "state": state,
+        "merged_at": merged_at,
+        "user": {"login": "alice"},
+        "html_url": f"https://github.com/o/r/pull/{number}",
+        "base": {"ref": base, "sha": "b" * 40},
+        "head": {"ref": head, "sha": "h" * 40},
+    }
+
+
+def test_fetch_stack_keeps_the_layers_bottom_to_top(monkeypatch) -> None:
+    payload = {
+        "number": 9,
+        "base": {"ref": "main"},
+        "pull_requests": [
+            _stack_pr(3, "main", "one", state="closed", merged_at="2026-11-01T00:00:00Z"),
+            _stack_pr(1, "one", "two"),
+            _stack_pr(5, "two", "three"),
+        ],
+    }
+    captured: dict = {}
+
+    def fake_run(cmd, *, capture_output=False, text=False, check=False, **kw):
+        captured["cmd"] = cmd
+        return _FakeProc(stdout=json.dumps(payload))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    stack = gh.fetch_stack("o/r", 9)
+
+    assert captured["cmd"] == ["gh", "api", "repos/o/r/stacks/9"]
+    assert stack is not None
+    assert [pr.number for pr in stack.layers] == [3, 1, 5]
+    assert stack.states == ["merged", "open", "open"]
+    assert [pr.number for pr in stack.open_layers()] == [1, 5]
+    assert (stack.layers[1].base_ref, stack.layers[1].head_ref, stack.layers[1].author) == ("one", "two", "alice")
+
+
+def test_fetch_stack_returns_none_for_a_number_that_is_not_a_stack(monkeypatch) -> None:
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_a, **_kw: _FakeProc(stderr="gh: Not Found (HTTP 404)\n", returncode=1)
+    )
+    assert gh.fetch_stack("o/r", 7) is None
+
+
+def test_fetch_stack_raises_on_other_failures(monkeypatch) -> None:
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_a, **_kw: _FakeProc(stderr="gh: Bad credentials (HTTP 401)\n", returncode=1)
+    )
+    with pytest.raises(gh.GhError, match="HTTP 401"):
+        gh.fetch_stack("o/r", 7)
+
+
+# ---------------------------------------------------------------------------
 # pick_pr_interactive
 # ---------------------------------------------------------------------------
 
@@ -176,28 +236,34 @@ def _prs() -> list[gh.OpenPR]:
 def test_picker_selects_by_number() -> None:
     out = io.StringIO()
     in_ = io.StringIO("2\n")
-    chosen = gh.pick_pr_interactive("o/r", _prs(), out=out, in_=in_)
+    chosen = gh.pick_pr_interactive("Open PRs", _prs(), out=out, in_=in_)
     assert chosen == 45
+
+
+def test_picker_prints_the_heading() -> None:
+    out = io.StringIO()
+    gh.pick_pr_interactive("Open PRs of stack #9", _prs(), out=out, in_=io.StringIO("1\n"))
+    assert out.getvalue().startswith("Open PRs of stack #9:\n")
 
 
 def test_picker_quit_returns_none() -> None:
     out = io.StringIO()
     in_ = io.StringIO("q\n")
-    chosen = gh.pick_pr_interactive("o/r", _prs(), out=out, in_=in_)
+    chosen = gh.pick_pr_interactive("Open PRs", _prs(), out=out, in_=in_)
     assert chosen is None
 
 
 def test_picker_eof_returns_none() -> None:
     out = io.StringIO()
     in_ = io.StringIO("")
-    chosen = gh.pick_pr_interactive("o/r", _prs(), out=out, in_=in_)
+    chosen = gh.pick_pr_interactive("Open PRs", _prs(), out=out, in_=in_)
     assert chosen is None
 
 
 def test_picker_out_of_range_returns_none() -> None:
     out = io.StringIO()
     in_ = io.StringIO("9\n")
-    chosen = gh.pick_pr_interactive("o/r", _prs(), out=out, in_=in_)
+    chosen = gh.pick_pr_interactive("Open PRs", _prs(), out=out, in_=in_)
     assert chosen is None
     assert "invalid selection" in out.getvalue()
 
@@ -205,7 +271,7 @@ def test_picker_out_of_range_returns_none() -> None:
 def test_picker_garbage_returns_none() -> None:
     out = io.StringIO()
     in_ = io.StringIO("not-a-number\n")
-    chosen = gh.pick_pr_interactive("o/r", _prs(), out=out, in_=in_)
+    chosen = gh.pick_pr_interactive("Open PRs", _prs(), out=out, in_=in_)
     assert chosen is None
 
 

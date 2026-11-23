@@ -223,7 +223,9 @@ The three commands you'll actually use:
   review's thread, or settle it.
 - `scr pr <owner/repo> [<number>]` — the same flow against a GitHub
   PR. Omit the number to pick from the open PRs requesting your
-  review. Returns at once with the viewer's URL and the run id, like
+  review. A [stack](https://gh.io/stacks) number picks from the
+  stack's open PRs, bottom to top; each is reviewed as its own run,
+  diffed against its parent layer. Returns at once with the viewer's URL and the run id, like
   `scr review`; the server keeps running until the tab has been closed
   for the idle period. Needs the `gh` CLI on `PATH` and authenticated.
 

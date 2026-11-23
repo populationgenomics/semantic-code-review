@@ -104,6 +104,7 @@ def _run_pr(runs_root: Path, *, idle_timeout: int, foreground: bool = False) -> 
     )
     with (
         patch.object(pr_flow, "preflight_gh", lambda: None),
+        patch.object(pr_flow, "fetch_stack", lambda _repo, _number: None),
         patch.object(pr_flow, "materialize_github_pr_run", lambda _url, root: _fake_materialize(root)),
     ):
         return pr_flow.run_pr_flow(opts, argv=argv, foreground=foreground)

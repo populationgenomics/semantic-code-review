@@ -1,7 +1,8 @@
 """The `scr pr` command: resolve a PR, materialise its run, detach the
 review server.
 
-Preflights ``gh``, resolves the PR number (picker or explicit),
+Preflights ``gh``, resolves the PR number (picker, explicit, or a layer
+of a GitHub stack),
 materialises the [[run-directory]] and hands it to `runner.detach_server`,
 which spawns the server as a detached child and prints the viewer's URL
 and the run id (ADR 0009). The child — `scr pr … --serve-run <slug>` —
@@ -27,7 +28,7 @@ from .. import paths
 from ..fetch import GhFetchError, materialize_github_pr_run, preflight_gh
 from . import pending_review, runner
 from .config import ReviewConfig
-from .github import GhError, list_review_requested_prs, pick_pr_interactive
+from .github import GhError, fetch_stack, list_review_requested_prs, pick_pr_interactive
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,8 @@ class PrFlowOptions:
     """
 
     repo: str
+    #: A PR number or a GitHub stack number; None to pick from the PRs
+    #: requesting the user's review.
     number: int | None
     runs_root: pathlib.Path
     #: The review settings for the materialised run. A function of the
@@ -58,8 +61,8 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
       0 — the server is reachable; stdout ends `viewer: <url>`, `run_id: <slug>`
           (with `foreground`, begins with them, and the session has ended).
       1 — graceful user-abort: no PR picked.
-      2 — error condition: missing ``gh``, fetch failed, or the server
-          did not start (its log is printed).
+      2 — error condition: missing ``gh``, fetch failed, a stack with no
+          open PRs, or the server did not start (its log is printed).
     """
     try:
         preflight_gh()
@@ -67,12 +70,12 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
         _err(f"scr pr: {e}")
         return 2
 
-    number = opts.number
+    if opts.number is None:
+        code, number = _resolve_pr_number(opts.repo)
+    else:
+        code, number = _resolve_stack_layer(opts.repo, opts.number)
     if number is None:
-        code, picked = _resolve_pr_number(opts.repo)
-        if picked is None:
-            return code or 1
-        number = picked
+        return code or 1
 
     pr_url = f"https://github.com/{opts.repo}/pull/{number}"
     try:
@@ -134,9 +137,36 @@ def _resolve_pr_number(repo: str) -> tuple[int | None, int | None]:
     if len(prs) == 1:
         _err(f"scr pr: reviewing {repo}#{prs[0].number} — {prs[0].title}")
         return None, prs[0].number
-    picked = pick_pr_interactive(repo, prs)
+    picked = pick_pr_interactive(f"Open PRs awaiting your review in {repo}", prs)
     if picked is None:
         _err("scr pr: no PR selected")
+        return 1, None
+    return None, picked
+
+
+def _resolve_stack_layer(repo: str, number: int) -> tuple[int | None, int | None]:
+    """Map `number` to a PR: itself when it isn't a stack, else an open
+    layer of the stack, picked bottom to top.
+
+    Returns ``(exit_code, number)`` like `_resolve_pr_number`.
+    """
+    try:
+        stack = fetch_stack(repo, number)
+    except GhError as e:
+        _err(f"scr pr: {e}")
+        return 2, None
+    if stack is None:
+        return None, number
+    layers = stack.open_layers()
+    if not layers:
+        _err(f"scr pr: stack #{number} in {repo} has no open PRs")
+        return 2, None
+    if len(layers) == 1:
+        _err(f"scr pr: reviewing {repo}#{layers[0].number}, the one open PR of stack #{number} — {layers[0].title}")
+        return None, layers[0].number
+    picked = pick_pr_interactive(f"Open PRs of stack #{number} in {repo}, bottom to top", layers)
+    if picked is None:
+        _err(f"scr pr: no PR selected; pass one of stack #{number}'s PR numbers to review it directly")
         return 1, None
     return None, picked
 

@@ -22,6 +22,7 @@ Your job is to:
 |---|---|
 | `https://github.com/owner/repo/pull/42` | `scr pr owner/repo 42` |
 | `owner/repo#42` or `owner/repo 42` | `scr pr owner/repo 42` |
+| `owner/repo 190` where 190 is a GitHub stack number | `scr pr owner/repo 190` — the number may be a PR or a stack; `scr pr` tells them apart (see Step 3) |
 | `owner/repo` (no number) | `scr pr owner/repo` — `scr pr` shows a picker or auto-selects the single review-requested PR |
 | (empty) | Try to infer the repo from `git remote get-url origin` in the cwd: parse `git@github.com:owner/repo.git` or `https://github.com/owner/repo(.git)?` into `owner/repo`. If found, run `scr pr owner/repo` (lets the user pick from open PRs requesting their review). If not found, ask the user. |
 
@@ -65,6 +66,8 @@ The command:
 > The viewer for <repo>#<number> is open. Comments you **Send** go into your pending review on GitHub as you send them; **Submit** in the browser publishes the review (Comment, Approve or Request changes). Nothing comes back here.
 
 That's it. Don't wait for anything, don't poll, don't offer to walk through comments — you never see them. Offer to open the URL only if the browser didn't.
+
+If the number was a stack with more than one open PR, `scr pr` prints its open PRs bottom to top on stderr, cannot read a choice without a terminal, and exits 1 with `no PR selected`. Show the user that list, ask which PR to review, and re-run with that PR's number.
 
 A non-zero exit means the review did not start: `gh` missing or unauthenticated, no PR picked, a fetch failure, or the server failing to start (stderr carries the message and points at the server log). Pass the message through to the user; don't try to fix `gh` yourself.
 
