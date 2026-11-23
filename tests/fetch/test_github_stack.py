@@ -169,3 +169,20 @@ def test_resolve_leaves_an_unstacked_pr_without_a_stack_entry() -> None:
     with patch("semantic_code_review.git_ops.subprocess.run", side_effect=_PrefixGh(answers)):
         resolved = resolve_github_pr("https://github.com/o/r/pull/4")
     assert "stack" not in resolved.spec.meta
+
+
+def test_fetch_layer_sources_reads_every_layer_in_stack_order() -> None:
+    answers = {("api", "repos/o/r/stacks/9"): _ok(_STACK)}
+    for n in (3, 1, 5):
+        answers[("pr", "view", str(n), "--repo", "o/r", "--json", "body", "--jq", ".body")] = (0, f"body {n}\n", "")
+        answers[("pr", "diff", str(n), "--repo", "o/r")] = (0, f"diff {n}", "")
+    with patch("semantic_code_review.git_ops.subprocess.run", side_effect=_FakeGh(answers)):
+        stack = github_stack.fetch_stack("o/r", 9)
+        assert stack is not None
+        sources = github_stack.fetch_layer_sources("o/r", stack)
+    assert [(s.layer.number, s.body, s.raw_diff) for s in sources] == [
+        (3, "body 3", "diff 3"),
+        (1, "body 1", "diff 1"),
+        (5, "body 5", "diff 5"),
+    ]
+    assert stack.layers[0].head_sha == "h" * 40

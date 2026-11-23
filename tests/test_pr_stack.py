@@ -14,7 +14,14 @@ def _stack(*layers: tuple[int, str]) -> github_stack.PrStack:
         number=9,
         layers=[
             github_stack.StackLayer(
-                number=n, title=f"PR {n}", author="a", head_ref="h", base_ref="b", state=state, url=""
+                number=n,
+                title=f"PR {n}",
+                author="a",
+                head_ref="h",
+                base_ref="b",
+                state=state,
+                url="",
+                head_sha="0" * 40,
             )
             for n, state in layers
         ],

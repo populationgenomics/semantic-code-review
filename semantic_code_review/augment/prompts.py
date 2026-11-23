@@ -674,6 +674,43 @@ def format_figure_context(figure_family: str, cast: Sequence[str]) -> str:
 # which text governs.
 
 
+STACK_ROLE = (
+    "You are writing the guide to a GitHub stack of pull requests: a document ABOUT the "
+    "stack, for a reviewer about to review its layers one by one."
+)
+
+
+STACK_GUIDANCE = (
+    "A stack is a chain of PRs, each based on the head of the one below it, so each "
+    "layer's diff holds only that layer's change. You receive every layer bottom to top: "
+    "its number, title, state, description, diffstat and hunk headers (no bodies), and "
+    "the files more than one layer touches, which are computed, not inferred.\n\n"
+    "Submit:\n"
+    "- `arc`: what the stack builds end to end, as markdown — two to four short "
+    "paragraphs. Name the end state first, then the route the layers take to it. Do not "
+    "list the layers; the layer entries do that.\n"
+    "- `layers`: one entry per layer, in stack order, each naming its layer by `number`.\n"
+    "  - `contribution`: one to three sentences on what this layer adds or changes, "
+    "concretely — the modules, types or commands it introduces, not 'improves X'.\n"
+    "  - `builds_on`: numbers of earlier (lower) layers whose work this one directly "
+    "uses or modifies. Empty when it stands on the trunk alone.\n"
+    "  - `weight`: `core` for a layer whose design choices the rest depend on or that "
+    "carries the substance of the change; `supporting` for a layer that applies or "
+    "extends a core one; `mechanical` for moves, renames, regenerated output, "
+    "dependency bumps or test-only reshuffles a reviewer can skim. Size alone does not "
+    "decide weight: a short layer that fixes an interface is `core`.\n"
+    "  - `weight_reason`: one sentence saying why.\n"
+    "- `revisions`: one entry per file in the computed multi-layer list, naming it by "
+    "`path`. `relation` is `replaces` when a later layer rewrites or removes what an "
+    "earlier one added there — a reviewer should then read the earlier version lightly — "
+    "and `extends` when the later layers add to it. `note` is one sentence on what "
+    "changes across the layers. Only paths from the computed list are accepted.\n\n"
+    "Ground every claim in the titles, descriptions and hunk headers. When the headers "
+    "cannot tell you something (whether a later hunk replaces an earlier one, say), say "
+    "so in the note rather than guessing."
+)
+
+
 def format_house_style(text: str) -> str:
     """Wrap the reviewed repo's house-style note as a guidance block.
 

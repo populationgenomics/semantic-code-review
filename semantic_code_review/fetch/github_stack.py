@@ -10,6 +10,7 @@ values.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -29,6 +30,7 @@ class StackLayer:
     #: `open`, `closed`, or `merged`.
     state: str
     url: str
+    head_sha: str
 
 
 @dataclass(frozen=True)
@@ -108,7 +110,47 @@ def _layer_from_json(item: dict[str, Any]) -> StackLayer:
         base_ref=str(item["base"]["ref"]),
         state=state,
         url=str(item["html_url"]),
+        head_sha=str(item["head"]["sha"]),
     )
 
 
-__all__ = ["PrStack", "StackLayer", "fetch_stack", "fetch_stack_of_pr", "stack_meta"]
+@dataclass(frozen=True)
+class LayerSource:
+    """What the stack document reads of one layer: its description and
+    its diff against the layer below.
+    """
+
+    layer: StackLayer
+    body: str
+    raw_diff: str
+
+
+#: Concurrent `gh` calls when fetching every layer of a stack.
+_FETCH_WORKERS = 8
+
+
+def fetch_layer_sources(repo: str, stack: PrStack) -> list[LayerSource]:
+    """Every layer's body and diff, bottom to top.
+
+    Raises:
+        git_ops.GhError: Any layer's fetch failed.
+    """
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_FETCH_WORKERS) as pool:
+        return list(pool.map(lambda layer: _layer_source(repo, layer), stack.layers))
+
+
+def _layer_source(repo: str, layer: StackLayer) -> LayerSource:
+    body = git_ops.gh("pr", "view", str(layer.number), "--repo", repo, "--json", "body", "--jq", ".body")
+    raw_diff = git_ops.gh("pr", "diff", str(layer.number), "--repo", repo)
+    return LayerSource(layer=layer, body=body.strip(), raw_diff=raw_diff)
+
+
+__all__ = [
+    "LayerSource",
+    "PrStack",
+    "StackLayer",
+    "fetch_layer_sources",
+    "fetch_stack",
+    "fetch_stack_of_pr",
+    "stack_meta",
+]
