@@ -26,9 +26,10 @@ from dataclasses import dataclass
 
 from .. import paths
 from ..fetch import GhFetchError, materialize_github_pr_run, preflight_gh
+from ..fetch.github_stack import fetch_stack
 from . import pending_review, runner
 from .config import ReviewConfig
-from .github import GhError, fetch_stack, list_review_requested_prs, pick_pr_interactive
+from .github import GhError, OpenPR, list_review_requested_prs, pick_pr_interactive
 
 
 @dataclass(frozen=True)
@@ -164,7 +165,9 @@ def _resolve_stack_layer(repo: str, number: int) -> tuple[int | None, int | None
     if len(layers) == 1:
         _err(f"scr pr: reviewing {repo}#{layers[0].number}, the one open PR of stack #{number} — {layers[0].title}")
         return None, layers[0].number
-    picked = pick_pr_interactive(f"Open PRs of stack #{number} in {repo}, bottom to top", layers)
+    picked = pick_pr_interactive(
+        f"Open PRs of stack #{number} in {repo}, bottom to top", [OpenPR.from_stack_layer(layer) for layer in layers]
+    )
     if picked is None:
         _err(f"scr pr: no PR selected; pass one of stack #{number}'s PR numbers to review it directly")
         return 1, None

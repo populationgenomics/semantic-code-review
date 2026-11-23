@@ -29,6 +29,7 @@ from pathlib import Path
 
 from .. import git_ops, paths
 from ..git_ops import GhError, GhMissingError
+from . import github_stack
 from .run_source import RunSpec, materialize_run_metadata
 
 _PR_URL_RE = re.compile(r"https?://github\.com/([^/]+)/([^/]+)/pull/(\d+)/?")
@@ -148,11 +149,17 @@ class GithubResolved:
 def resolve_github_pr(pr_url: str) -> GithubResolved:
     """Hit `gh` for metadata + diff; package into a `GithubResolved`.
 
+    A PR in a GitHub stack gets its place in the stack on `meta["stack"]`
+    (`github_stack.stack_meta`).
+
     Side-effect-free above the gh subprocess calls — does not touch
     the filesystem. Caller-owned: deciding where to write artefacts.
     """
     ref = parse_pr_url(pr_url)
     meta = _fetch_pr_meta(ref)
+    stack = github_stack.fetch_stack_of_pr(ref.slug, ref.number)
+    if stack is not None:
+        meta["stack"] = github_stack.stack_meta(stack, ref.number)
     base_sha = meta["baseRefOid"]
     head_sha = meta["headRefOid"]
     raw_diff = _fetch_pr_diff(ref)

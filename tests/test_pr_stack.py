@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import pytest
 
+from semantic_code_review.fetch import github_stack
 from semantic_code_review.review import github as gh
 from semantic_code_review.review import pr_flow
 
 
-def _pr(number: int) -> gh.OpenPR:
-    return gh.OpenPR(number=number, title=f"PR {number}", author="a", head_ref="h", base_ref="b", updated_at="", url="")
-
-
-def _stack(*layers: tuple[int, str]) -> gh.PrStack:
-    return gh.PrStack(number=9, layers=[_pr(n) for n, _ in layers], states=[s for _, s in layers])
+def _stack(*layers: tuple[int, str]) -> github_stack.PrStack:
+    return github_stack.PrStack(
+        number=9,
+        layers=[
+            github_stack.StackLayer(
+                number=n, title=f"PR {n}", author="a", head_ref="h", base_ref="b", state=state, url=""
+            )
+            for n, state in layers
+        ],
+    )
 
 
 @pytest.fixture

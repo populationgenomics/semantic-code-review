@@ -55,6 +55,10 @@ def format_overview_prompt(
             body = body[:4000] + "\n... [PR body truncated for brevity] ..."
         parts.append(f"body:\n{body}\n")
 
+    stack = meta.get("stack")
+    if stack is not None:
+        parts.append(_format_stack(stack, meta["number"]))
+
     parts.append("# Diffstat")
     for f in diff.files:
         adds = sum(sum(1 for ln in h.parsed.body.splitlines() if ln.startswith("+")) for h in f.hunks)
@@ -75,6 +79,22 @@ def format_overview_prompt(
         parts.append(seed)
 
     return "\n".join(parts) + "\n"
+
+
+def _format_stack(stack: dict[str, Any], pr_number: int) -> str:
+    """Render a stacked PR's place in its stack (`fetch.github_stack.stack_meta`)."""
+    layers = stack["layers"]
+    lines = [
+        "# Stack",
+        f"This PR is layer {stack['position']} of {len(layers)} in GitHub stack #{stack['number']}. "
+        "Each layer is its own PR and diffs against the layer below it, so the diff below holds "
+        "only this layer's change. The other layers, bottom to top, are context, not part of "
+        "the change under review:",
+    ]
+    for i, layer in enumerate(layers, start=1):
+        marker = "  <- this PR" if layer["number"] == pr_number else ""
+        lines.append(f"  {i}. #{layer['number']} {layer['title']} ({layer['state']}){marker}")
+    return "\n".join(lines) + "\n"
 
 
 def _format_symbol_seed(delta: SymbolDelta | None) -> str:

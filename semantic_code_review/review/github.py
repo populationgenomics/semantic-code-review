@@ -1,13 +1,12 @@
 """GitHub PR-review helpers for the `scr pr` command.
 
-Four responsibilities:
+Three responsibilities:
 
 1. Enumerate open PRs in a repo where the current `gh` user has been
    requested as a reviewer (so the no-number invocation can either
    auto-select a single match or present a picker).
-2. Resolve a GitHub stack number to its PRs, bottom to top.
-3. Run a numbered stdin picker when there's more than one match.
-4. Map a [[reviewer-comment]] to the shape GitHub's review mutations
+2. Run a numbered stdin picker when there's more than one match.
+3. Map a [[reviewer-comment]] to the shape GitHub's review mutations
    take (`PostedComment`): an anchored thread, or a reply to an
    upstream comment by its node id.
 
@@ -27,14 +26,15 @@ from dataclasses import dataclass
 from typing import Any, TextIO
 
 from .. import git_ops
+from ..fetch import github_stack
 
 log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class OpenPR:
-    """A single PR row, from `gh pr list` or a stack's `pull_requests`.
-    Missing keys come back as empty strings.
+    """A single PR row, from `gh pr list` or a stack layer. Missing keys
+    come back as empty strings.
     """
 
     number: int
@@ -44,6 +44,18 @@ class OpenPR:
     base_ref: str
     updated_at: str
     url: str
+
+    @classmethod
+    def from_stack_layer(cls, layer: github_stack.StackLayer) -> OpenPR:
+        return cls(
+            number=layer.number,
+            title=layer.title,
+            author=layer.author,
+            head_ref=layer.head_ref,
+            base_ref=layer.base_ref,
+            updated_at="",
+            url=layer.url,
+        )
 
     def picker_line(self) -> str:
         """Two-line entry the picker prints for this PR."""
@@ -137,62 +149,6 @@ def _open_pr_from_json(item: dict[str, Any]) -> OpenPR:
         updated_at=str(item.get("updatedAt") or ""),
         url=str(item.get("url") or ""),
     )
-
-
-@dataclass(frozen=True)
-class PrStack:
-    """A GitHub stacked-PR chain: each PR's base is the head of the one
-    below it, so each diffs against its parent layer.
-    """
-
-    number: int
-    #: Bottom (based on the trunk) to top.
-    layers: list[OpenPR]
-    #: Parallel to `layers`: `open`, `closed`, or `merged`.
-    states: list[str]
-
-    def open_layers(self) -> list[OpenPR]:
-        return [pr for pr, state in zip(self.layers, self.states, strict=True) if state == "open"]
-
-
-def fetch_stack(repo: str, number: int) -> PrStack | None:
-    """The stack `number` in `repo`, or None if GitHub has no such stack.
-
-    Stack and PR numbers share no values, so None means `number` may be
-    a PR. Any failure other than a 404 raises `GhError`.
-    """
-    rc, stdout, stderr = git_ops.gh_capture("api", f"repos/{repo}/stacks/{number}")
-    if rc != 0:
-        if "(HTTP 404)" in stderr:
-            return None
-        raise GhError(f"`gh api repos/{repo}/stacks/{number}` failed: {stderr.strip() or stdout.strip()}")
-    raw = json.loads(stdout)
-    prs = raw["pull_requests"]
-    return PrStack(
-        number=int(raw["number"]),
-        layers=[_open_pr_from_stack_json(item) for item in prs],
-        states=[_stack_pr_state(item) for item in prs],
-    )
-
-
-def _open_pr_from_stack_json(item: dict[str, Any]) -> OpenPR:
-    user = item.get("user") or {}
-    return OpenPR(
-        number=int(item["number"]),
-        title=str(item.get("title") or ""),
-        author=str(user.get("login") or ""),
-        head_ref=str(item["head"]["ref"]),
-        base_ref=str(item["base"]["ref"]),
-        updated_at="",
-        url=str(item.get("html_url") or ""),
-    )
-
-
-def _stack_pr_state(item: dict[str, Any]) -> str:
-    """REST reports a merged PR as `closed` with `merged_at` set."""
-    if item.get("merged_at"):
-        return "merged"
-    return str(item["state"])
 
 
 def pick_pr_interactive(

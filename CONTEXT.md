@@ -18,7 +18,10 @@ location is `~/.cache/scr/runs/<sha256-of-git-common-dir>/<run-slug>/`;
 overridable with `--runs-root`. Contents:
 
 - `meta.json` — PR-shaped metadata (title, body, base/head SHAs, file
-  list, mode).
+  list, mode). A PR in a GitHub stack also carries `stack`: the stack
+  number, the PR's 1-based position, and every layer's number, title
+  and state, bottom to top (`fetch/github_stack.py`). The overview
+  prompt renders it so a layer is read as one step of the stack.
 - `raw.diff` — the unified diff before any LLM augmentation.
 - `augmented.diff` + `augmented.scr.json` — the [[augmented-diff]]
   artefacts emitted by the augment pipeline (paired; same data, two
