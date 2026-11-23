@@ -114,9 +114,23 @@ async function boot(): Promise<void> {
     // after the first paint would show the diff and then take it away.
     await Explainer.load();
   }
-  // A stack layer's guide to its stack (ADR 0010); it renders in overview
-  // mode, which loads it on first paint.
-  if (DATA.stack) Stack.init(SESSION_ENDPOINT, DATA, () => Render.render());
+  // A stack layer (ADR 0010): the layer picker in the top bar, and the
+  // stack guide in overview mode. Loaded now, not awaited: it asks
+  // GitHub, and the diff does not wait on it.
+  if (DATA.stack) {
+    // The picker repaints itself; the page only shows the stack in
+    // overview mode, so only that mode repaints for it.
+    Stack.init(DATA, {
+      onChange: () => {
+        if (Render.mode() === "overview") Render.render();
+      },
+      navigate: (path) => window.location.assign(path),
+    });
+    const bar = document.querySelector(".pr-bar");
+    if (!bar) throw new Error(".pr-bar missing from the viewer shell");
+    Stack.mountPicker(bar);
+    void Stack.load();
+  }
   Render.init(DATA);       // wires hash + keyboard + initial paint
   Progress.init(DATA);
   installPrHeader(DATA);
@@ -143,7 +157,7 @@ function showBootError(e: unknown): void {
   app.appendChild(msg);
 }
 
-fetch("/data.json", { cache: "no-store" })
+fetch(`${SESSION_ENDPOINT}/data.json`, { cache: "no-store" })
   .then((r) => {
     if (!r.ok) throw new Error(`GET /data.json -> ${r.status}`);
     return r.json() as Promise<ViewerData>;
@@ -252,6 +266,8 @@ function installSessionEvents(): void {
     explainer: (payload) => Explainer.onEvent(payload),
     // A stack guide generated from this or any other layer's tab.
     stack: (payload) => Stack.onEvent(payload),
+    // A layer finished augmenting: the picker's statuses moved.
+    stackStatus: () => void Stack.load(),
     // Console stream (Slice 2): the worker fans deltas/tool-activity
     // out here; Console filters by its own console_id and ignores the
     // rest. The single EventSource is shared with the augment events.

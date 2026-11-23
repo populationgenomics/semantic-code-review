@@ -395,9 +395,8 @@ function _setGlobalFold(fold: FoldMode): void {
 function _renderOverviewMode(app: HTMLElement): void {
   const pane = Explainer.renderPane();
   // A stack layer's guide to the whole stack leads the document (ADR
-  // 0010). Loading it asks GitHub, so it waits for the mode's first paint.
+  // 0010).
   if (Stack.active()) {
-    if (Stack.needsLoad()) void Stack.load();
     pane.prepend(Stack.renderSection());
   }
   ExplainerPanel.mount(app, pane, _PANEL_HOST);

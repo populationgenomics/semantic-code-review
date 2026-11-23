@@ -41,8 +41,9 @@ interface ViewerData {
    *  off; the overview-mode button is then not mounted at all. Rides
    *  /data.json because the button is decided before augment finishes. */
   explainer?: boolean;
-  /** Whether this PR is a layer of a GitHub stack with stack routes
-   *  (ADR 0010); overview mode then shows the stack guide. */
+  /** Whether this PR is a layer of a GitHub stack served by the stack's
+   *  server (ADR 0010): the top bar has the layer picker, and overview
+   *  mode shows the stack guide. */
   stack?: boolean;
   /** Who the review's comments are for (ADR 0009). `claude` in review
    *  mode: the listening indicator is mounted beside Send all. `github`
@@ -463,6 +464,9 @@ interface StackDocumentLayer {
   number: number;
   title: string;
   state: string;
+  /** One line for the layer picker. Null for a layer the model gave no
+   *  entry. */
+  summary: string | null;
   /** Null for a layer the model gave no entry. */
   contribution: string | null;
   builds_on: number[];
@@ -487,11 +491,29 @@ interface StackDocument {
   dropped: string[];
 }
 
+/** How far a layer has been reviewed: an augmented run at its current
+ *  head, augmenting on the server now, mounted without augmentation, or
+ *  none of these. */
+type StackLayerStatus = "reviewed" | "processing" | "open" | "not-opened";
+
+interface StackLayer {
+  number: number;
+  title: string;
+  state: string;
+  /** The PR on GitHub. */
+  url: string;
+  /** The document's one line for the layer; null without a document. */
+  summary: string | null;
+  status: StackLayerStatus;
+  /** The layer's mount on the stack's server: `/pr/<n>`. */
+  path: string;
+}
+
 /** `GET /stack`, `POST /stack`, and the `stack` SSE frame. */
 interface StackPayload {
   number: number;
   /** The stack as GitHub reports it now, bottom to top. */
-  layers: { number: number; title: string; state: string; url: string }[];
+  layers: StackLayer[];
   document: StackDocument | null;
   /** The document was written over a different set of layers or heads. */
   stale: boolean;

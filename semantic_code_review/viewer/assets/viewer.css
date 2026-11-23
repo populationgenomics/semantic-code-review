@@ -2395,3 +2395,43 @@ span.explainer-ref:hover { text-decoration: none; }
 .stack-revision-layers {
   margin: 4px 0 0; font-family: var(--mono); font-size: 12px; color: var(--fg-muted);
 }
+/* A layer's review status, glyph and word, beside the weight's pill. */
+.stack-status {
+  font-size: 12px; color: var(--fg-muted);
+  border: 1px solid var(--border); border-radius: 10px; padding: 0 8px; white-space: nowrap;
+}
+.stack-status-reviewed { color: var(--fg); }
+
+/* The layer picker: a peer of the mode button in the top bar, its menu
+   dropping below the bar. */
+.stack-picker { position: relative; }
+.stack-picker-toggle {
+  background: transparent; border: 1px solid var(--border); color: var(--fg);
+  padding: 4px 10px; font-size: 12px; border-radius: 6px; cursor: pointer; white-space: nowrap;
+}
+.stack-picker-toggle:hover, .stack-picker-toggle[aria-expanded="true"] { background: var(--bg-panel); }
+.stack-picker-menu {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 60;
+  width: min(640px, 90vw); max-height: 70vh; overflow-y: auto;
+  background: var(--bg-alt); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); padding: 6px;
+}
+.stack-picker-head { font-size: 12px; color: var(--fg-muted); padding: 4px 8px 8px; }
+.stack-picker-note { font-size: 13px; color: var(--fg-muted); margin: 6px 8px; }
+.stack-picker-list { list-style: none; margin: 0; padding: 0; }
+.stack-picker-pick {
+  display: block; width: 100%; text-align: left; background: transparent; border: none;
+  color: var(--fg); padding: 6px 8px; border-radius: 6px; cursor: pointer; font: inherit;
+}
+.stack-picker-pick:hover { background: var(--bg-panel); }
+.stack-picker-current .stack-picker-pick { background: var(--box); }
+.stack-picker-line { display: flex; gap: 8px; align-items: baseline; font-size: 13px; }
+.stack-picker-pos { color: var(--fg-dim); font-variant-numeric: tabular-nums; min-width: 2ch; text-align: right; }
+.stack-picker-title {
+  font-weight: 600; flex: 1 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.stack-picker-summary {
+  font-size: 12px; color: var(--fg-muted); margin: 2px 0 0 calc(2ch + 8px);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
