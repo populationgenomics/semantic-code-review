@@ -25,6 +25,7 @@ from .agents import Client
 from .pass_ import PassMeta, run_pass
 from .prompts import STACK_GUIDANCE, STACK_ROLE
 from .stack_doc_schema import (
+    DOCUMENT_FORMAT,
     DocumentLayer,
     DocumentRevision,
     LayerSubmission,
@@ -123,6 +124,7 @@ def build_document(
                 number=layer.number,
                 title=layer.title,
                 state=layer.state,
+                summary=entry.summary,
                 contribution=entry.contribution,
                 builds_on=builds_on,
                 weight=entry.weight,
@@ -146,6 +148,7 @@ def build_document(
         for path, multi_layers in multi.items()
     ]
     return StackDocument(
+        format=DOCUMENT_FORMAT,
         stack_number=stack.number,
         key=stack_key(stack),
         arc=submission.arc,

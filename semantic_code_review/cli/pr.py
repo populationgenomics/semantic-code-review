@@ -36,7 +36,7 @@ def pr(
     number: int = typer.Argument(
         None,
         help=(
-            "PR number, or a GitHub stack number to pick one of the stack's open PRs. "
+            "PR number, or a GitHub stack number to open the stack at its lowest open PR. "
             "Omit to enumerate open PRs requesting your review; "
             "if exactly one matches it's used, otherwise a picker prompts."
         ),
@@ -139,7 +139,7 @@ def pr(
 
     if serve_run is not None:
         run_dir = paths.RunDir(runs_root / serve_run)
-        raise typer.Exit(code=serve_pr_run(run_dir, config_for(run_dir), argv=sys.argv[1:]))
+        raise typer.Exit(code=serve_pr_run(run_dir, config_for, argv=sys.argv[1:]))
 
     opts = PrFlowOptions(repo=repo, number=number, runs_root=runs_root, config_for=config_for)
     raise typer.Exit(code=run_pr_flow(opts, argv=sys.argv[1:], foreground=foreground))

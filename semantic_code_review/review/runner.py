@@ -34,7 +34,7 @@ from ..cache.store import CacheStore
 from ..fetch import materialize_local_diff_run
 from ..format.parse import parse_augmented_diff
 from ..viewer.build_json import build_pending_viewer_json, build_viewer_json
-from . import identity, servers
+from . import identity, servers, stream
 from .comments import Comment, CommentStore
 from .config import ReviewConfig
 from .pending_review import ReviewSink
@@ -47,7 +47,6 @@ from .session import (
     FoldSummaryCallable,
     ServerTasks,
 )
-from .stack import StackService
 
 log = logging.getLogger(__name__)
 
@@ -195,7 +194,7 @@ def detach_server(run_dir: paths.RunDir, cfg: ReviewConfig, *, argv: Sequence[st
     url = servers.ensure_server(run_dir, serve_argv(argv, cfg, run_dir), program=program)
     if url is None:
         return 2
-    _print_run_id(run_dir, url)
+    print_run_id(run_dir, url)
     return 0
 
 
@@ -215,7 +214,6 @@ def serve_foreground(
     argv: Sequence[str],
     program: str,
     github: ReviewSink | None = None,
-    stack_for: Callable[[Sequence[str]], StackService | None] | None = None,
 ) -> int:
     """`--foreground`: serve a materialised run in this process until the
     session ends — the idle clock, `POST /exit`, SIGTERM or Ctrl-C — and
@@ -236,8 +234,7 @@ def serve_foreground(
             cfg,
             argv=record_argv,
             github=github,
-            on_ready=lambda url: _print_run_id(run_dir, url),
-            stack_for=stack_for,
+            on_ready=lambda url: print_run_id(run_dir, url),
         )
     except KeyboardInterrupt:
         sys.stderr.write(f"{program}: interrupted; the server has stopped\n")
@@ -252,7 +249,6 @@ def serve_run(
     argv: Sequence[str],
     github: ReviewSink | None = None,
     on_ready: Callable[[str], None] | None = None,
-    stack_for: Callable[[Sequence[str]], StackService | None] | None = None,
 ) -> int:
     """Serve an already-materialised run until the tab has been gone for
     the idle period. What `--serve-run` runs as the detached server, and
@@ -265,9 +261,7 @@ def serve_run(
     `argv` is what `server.json` records for `scr runs restart`: the
     detached server's own arguments (`sys.argv[1:]`). `on_ready` runs
     with the URL once the server is reachable; the detached server has
-    none — nothing it prints is for the caller's process. `stack_for`
-    builds the run's stack routes (ADR 0010) from that `argv`, which is
-    what a sibling layer's server is started from.
+    none — nothing it prints is for the caller's process.
     """
     if not run_dir.meta.exists():
         sys.stderr.write(f"scr: {run_dir.path} is not a run directory\n")
@@ -276,7 +270,7 @@ def serve_run(
     # way the idle clock does: `serve_review`'s finally stops the server
     # and removes the record, so the next `--wait` reads `ended` rather
     # than meeting a stale record.
-    signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     tasks = build_server_tasks(run_dir, cfg)
     if not cfg.augment:
         ensure_augmented_diff(run_dir)
@@ -288,16 +282,15 @@ def serve_run(
         argv=argv,
         github=github,
         on_ready=on_ready,
-        stack=None if stack_for is None else stack_for(argv),
     )
     return 0
 
 
-def _exit_on_sigterm(signum: int, frame: object) -> None:
+def exit_on_sigterm(signum: int, frame: object) -> None:
     raise SystemExit(0)
 
 
-def _print_run_id(run_dir: paths.RunDir, url: str) -> None:
+def print_run_id(run_dir: paths.RunDir, url: str) -> None:
     """The two stdout lines a caller reads: the viewer's URL, then the run
     id last, as `run_id: <slug>`.
     """
@@ -341,7 +334,6 @@ def serve_review(
     argv: Sequence[str],
     github: ReviewSink | None = None,
     on_ready: Callable[[str], None] | None = None,
-    stack: StackService | None = None,
 ) -> ServeResult:
     """Render the viewer for a populated run dir, host the back-channel
     server, block until the session ends, and return the comments left.
@@ -376,7 +368,7 @@ def serve_review(
         # and shows "analysing…" placeholders for each hunk.
         viewer_json = build_pending_viewer_json(run_dir, skip_globs=cfg.skip_globs)
     else:
-        viewer_json = _load_viewer_json(run_dir)
+        viewer_json = load_viewer_json(run_dir)
     srv = ReviewServer(
         run_dir=run_dir,
         viewer_json=viewer_json,
@@ -389,7 +381,6 @@ def serve_review(
         # decide whether to mount the overview-mode button on its first
         # /data.json, well before augmentation has finished.
         explainer=tasks.explainer is not None,
-        stack=stack,
     )
     if github is not None:
         srv.session.resume_pending_review()
@@ -398,7 +389,7 @@ def serve_review(
         log.info("review server at %s", srv.url())
         sys.stderr.write(f"scr review: listening on {srv.url()}\n")
         sys.stderr.flush()
-        _write_server_json(run_dir, srv)
+        write_record(run_dir.server_json, srv.info)
         # Route the CLI backend's per-spawn debug records to the viewer's
         # drawer. Bound before augmentation so its spawns are captured too.
         if cfg.debug and tasks.bind_debug_sink is not None:
@@ -431,7 +422,7 @@ def serve_review(
                 # the diff. Handed over here rather than at start() so a
                 # tab that opens mid-pass sees them refuse rather than
                 # resolve half a diff.
-                srv.attach(tasks, _load_viewer_json(run_dir))
+                srv.attach(tasks, load_viewer_json(run_dir))
                 srv.publish("done", {"reason": "augment-complete"})
             if augment_error is not None and not isinstance(augment_error, Exception):
                 # KeyboardInterrupt / SystemExit shouldn't be swallowed —
@@ -457,13 +448,13 @@ def serve_review(
     return ServeResult(comments=store.all(), clean=clean)
 
 
-def _write_server_json(run_dir: paths.RunDir, srv: ReviewServer) -> None:
-    """Record the server (`stream.ServerInfo`). Written whole then
-    renamed, so a reader never sees a torn record.
+def write_record(path: Path, info: stream.ServerInfo) -> None:
+    """Write a server record (`server.json`). Written whole then renamed,
+    so a reader never sees a torn record.
     """
-    tmp = run_dir.server_json.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(srv.info.to_json(), indent=2), encoding="utf-8")
-    os.replace(tmp, run_dir.server_json)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(info.to_json(), indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _build_fold_summary_task(
@@ -620,7 +611,7 @@ def _build_console_task(
     return task
 
 
-def _load_viewer_json(run_dir: paths.RunDir) -> dict:
+def load_viewer_json(run_dir: paths.RunDir) -> dict:
     meta = json.loads(run_dir.meta.read_text(encoding="utf-8"))
     if not run_dir.augmented.exists():
         return {"version": "1", "pr": {}, "files": []}

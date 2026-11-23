@@ -44,7 +44,6 @@ from typing import Any, Literal, Protocol
 
 from .. import errors, paths
 from . import comments, github_graphql, pending_review
-from . import stack as stack_routes
 
 log = logging.getLogger(__name__)
 
@@ -354,7 +353,7 @@ class ReviewSession:
         github: pending_review.ReviewSink | None = None,
         debug: bool = False,
         explainer_enabled: bool = False,
-        stack: stack_routes.StackService | None = None,
+        stack: bool = False,
     ) -> None:
         if (counterpart == "github") != (github is not None):
             raise ValueError("a GitHub counterpart needs a review sink, and only it takes one")
@@ -375,6 +374,7 @@ class ReviewSession:
         self._viewer_json = viewer_json
         self._publish = publish
         self._debug = debug
+        #: Whether the run is a layer of a GitHub stack its server serves.
         self._stack = stack
         self._tasks = ServerTasks()
         self._lock = threading.Lock()
@@ -427,7 +427,7 @@ class ReviewSession:
             "explainer": self.explainer_enabled,
             "counterpart": self.counterpart,
             "listening": self.listening,
-            "stack": self._stack is not None,
+            "stack": self._stack,
         }
         if self._github is not None:
             data["pending_review"] = self.pending_review_state()
@@ -1167,29 +1167,6 @@ class ReviewSession:
             head_sha=str(pr.get("head_sha", "")),
         )
         return None if document is None else document.model_dump(mode="json")
-
-    # --- stack document (ADR 0010) -------------------------------------
-
-    def stack_read(self) -> dict[str, Any]:
-        """`GET /stack`: the run's stack and its document."""
-        return self._require_stack().read()
-
-    def stack_generate(self) -> dict[str, Any]:
-        """`POST /stack`: write the document and fan it out to every tab."""
-        payload = self._require_stack().generate()
-        self._publish("stack", payload)
-        return payload
-
-    def stack_open(self, raw_pr: str) -> dict[str, Any]:
-        """`POST /stack/open/<pr>`: start or reuse a sibling layer's server."""
-        if not raw_pr.isdigit():
-            raise ReviewSessionError(400, f"not a PR number: {raw_pr!r}")
-        return self._require_stack().open_layer(int(raw_pr))
-
-    def _require_stack(self) -> stack_routes.StackService:
-        if self._stack is None:
-            raise ReviewSessionError(404, "this review's PR is not in a GitHub stack")
-        return self._stack
 
     # --- console (free-form Q&A) ----------------------------------------
 

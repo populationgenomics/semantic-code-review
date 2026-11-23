@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import pathlib
 import sys
 import time
 import urllib.error
@@ -106,8 +107,15 @@ def read_server_info(run_dir: paths.RunDir) -> ServerInfo | None:
     file is absent or not a record. Says nothing about liveness — see
     `server_alive`.
     """
+    return read_record(run_dir.server_json)
+
+
+def read_record(path: pathlib.Path) -> ServerInfo | None:
+    """The server record at `path` — a run's `server.json`, or a stack
+    server's record; None when the file is absent or not a record.
+    """
     try:
-        raw = run_dir.server_json.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8")
     except OSError:
         return None
     try:

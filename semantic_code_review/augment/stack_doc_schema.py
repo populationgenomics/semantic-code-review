@@ -7,6 +7,7 @@ without importing the pass (`stack_doc`) and pydantic-ai with it.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pathlib
 from typing import Literal
@@ -15,6 +16,12 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .. import errors
 from ..fetch import github_stack
+
+log = logging.getLogger(__name__)
+
+#: The persisted document's shape. A file of another format is not read:
+#: it lacks what this one shows, and its layer key may still match.
+DOCUMENT_FORMAT = 2
 
 Weight = Literal["core", "supporting", "mechanical"]
 Relation = Literal["extends", "replaces"]
@@ -27,6 +34,7 @@ Relation = Literal["extends", "replaces"]
 
 class LayerSubmission(BaseModel):
     number: int = Field(description="The layer's PR number.")
+    summary: str = Field(description="One line, under 90 characters, on what the layer does.")
     contribution: str = Field(description="What this layer adds or changes, in one to three sentences.")
     builds_on: list[int] = Field(
         default_factory=list, description="PR numbers of lower layers whose work this one directly uses or modifies."
@@ -68,6 +76,7 @@ class DocumentLayer(BaseModel):
     number: int
     title: str
     state: str
+    summary: str | None = None
     contribution: str | None = None
     builds_on: list[int] = Field(default_factory=list)
     weight: Weight | None = None
@@ -86,6 +95,7 @@ class DocumentRevision(BaseModel):
 
 
 class StackDocument(BaseModel):
+    format: Literal[2]
     stack_number: int
     #: Bottom to top. The identity a stack must still match for this
     #: document to describe it.
@@ -118,7 +128,8 @@ def document_path(runs_root: pathlib.Path, repo: str, stack_number: int) -> path
 
 
 def load_document(path: pathlib.Path) -> StackDocument | None:
-    """The document at `path`, or None when there is none.
+    """The document at `path`, or None when there is none or it is of
+    another `DOCUMENT_FORMAT` (logged; the next generation replaces it).
 
     Raises:
         StackDocumentCorrupt: The file exists but does not parse.
@@ -126,8 +137,17 @@ def load_document(path: pathlib.Path) -> StackDocument | None:
     if not path.exists():
         return None
     try:
-        return StackDocument.model_validate_json(path.read_text(encoding="utf-8"))
-    except (OSError, ValidationError) as e:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise StackDocumentCorrupt(f"{path} is not a readable stack document: {e}") from e
+    if not isinstance(raw, dict):
+        raise StackDocumentCorrupt(f"{path} is not a readable stack document: not an object")
+    if raw.get("format") != DOCUMENT_FORMAT:
+        log.info("%s is stack document format %r, not %d; not read", path, raw.get("format"), DOCUMENT_FORMAT)
+        return None
+    try:
+        return StackDocument.model_validate(raw)
+    except ValidationError as e:
         raise StackDocumentCorrupt(f"{path} is not a readable stack document: {e}") from e
 
 
@@ -139,6 +159,7 @@ def save_document(path: pathlib.Path, doc: StackDocument) -> None:
 
 
 __all__ = [
+    "DOCUMENT_FORMAT",
     "DocumentLayer",
     "DocumentRevision",
     "LayerKey",

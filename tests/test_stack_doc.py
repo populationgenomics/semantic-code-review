@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from pydantic_ai.models.test import TestModel
@@ -66,9 +67,29 @@ def _submission(**overrides) -> stack_doc_schema.StackSubmission:
     base = {
         "arc": "builds a judge",
         "layers": [
-            {"number": 3, "contribution": "schema", "weight": "core", "weight_reason": "r"},
-            {"number": 1, "contribution": "loader", "builds_on": [3], "weight": "supporting", "weight_reason": "r"},
-            {"number": 5, "contribution": "judge", "builds_on": [1, 3], "weight": "core", "weight_reason": "r"},
+            {
+                "number": 3,
+                "summary": "schema in a line",
+                "contribution": "schema",
+                "weight": "core",
+                "weight_reason": "r",
+            },
+            {
+                "number": 1,
+                "summary": "loader in a line",
+                "contribution": "loader",
+                "builds_on": [3],
+                "weight": "supporting",
+                "weight_reason": "r",
+            },
+            {
+                "number": 5,
+                "summary": "judge in a line",
+                "contribution": "judge",
+                "builds_on": [1, 3],
+                "weight": "core",
+                "weight_reason": "r",
+            },
         ],
         "revisions": [{"path": "a.py", "relation": "replaces", "note": "n"}],
     }
@@ -80,6 +101,7 @@ def test_build_document_keeps_stack_order_and_labels_computed_revisions(stack, s
     doc = stack_doc.build_document(_submission(), stack=stack, multi=stack_doc.multi_layer_files(sources))
     assert [layer.number for layer in doc.layers] == [3, 1, 5]
     assert doc.layers[2].builds_on == [1, 3]
+    assert doc.layers[0].summary == "schema in a line"
     assert [(r.path, r.layers, r.relation) for r in doc.revisions] == [
         ("a.py", [3, 1, 5], "replaces"),
         ("b.py", [3, 5], None),
@@ -91,8 +113,15 @@ def test_build_document_keeps_stack_order_and_labels_computed_revisions(stack, s
 def test_build_document_drops_and_lists_what_addresses_nothing(stack, sources) -> None:
     submission = _submission(
         layers=[
-            {"number": 3, "contribution": "s", "builds_on": [5], "weight": "core", "weight_reason": "r"},
-            {"number": 42, "contribution": "?", "weight": "core", "weight_reason": "r"},
+            {
+                "number": 3,
+                "summary": "s in a line",
+                "contribution": "s",
+                "builds_on": [5],
+                "weight": "core",
+                "weight_reason": "r",
+            },
+            {"number": 42, "summary": "? in a line", "contribution": "?", "weight": "core", "weight_reason": "r"},
         ],
         revisions=[{"path": "c.py", "relation": "extends", "note": "n"}],
     )
@@ -114,6 +143,15 @@ def test_the_document_round_trips_and_a_torn_file_is_loud(tmp_path, stack, sourc
     path.write_text("{", encoding="utf-8")
     with pytest.raises(stack_doc_schema.StackDocumentCorrupt):
         stack_doc_schema.load_document(path)
+
+
+def test_a_document_of_another_format_reads_as_none(tmp_path, stack) -> None:
+    path = stack_doc_schema.document_path(tmp_path, "o/r", 9)
+    old = stack_doc.build_document(_submission(), stack=stack, multi={}).model_dump(mode="json")
+    del old["format"]
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(old), encoding="utf-8")
+    assert stack_doc_schema.load_document(path) is None
 
 
 @pytest.mark.parametrize("subprocess_backend", [False, True])

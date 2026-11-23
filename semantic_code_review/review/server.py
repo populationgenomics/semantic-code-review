@@ -1,7 +1,15 @@
-"""Ephemeral localhost HTTP server in front of one [[review-session]].
+"""Ephemeral localhost HTTP server in front of one or more
+[[review-session]]s.
 
 Spawned by ``scr review`` and ``scr pr``; dies when the idle timeout
 elapses (or on ``POST /exit``). No external deps — stdlib ``http.server``.
+
+Each session is mounted at a path prefix (ADR 0010): a single-run server
+mounts its one session at the root; a stack's server mounts each layer
+it has opened at ``/pr/<n>``. A request under a mount reaches that
+session with the prefix stripped, and each mount has its own SSE
+channel. The stack routes (``/stack``, ``/stack/open/<n>``) sit at the
+root, outside any mount.
 
 Transport only: a route decodes the request, calls the session, and
 turns what comes back into a response. The session's refusals arrive as
@@ -44,7 +52,7 @@ from .comments import CommentStore
 from .pending_review import ReviewSink
 from .prefs import PrefsStore
 from .session import Counterpart, ReviewSession, ServerTasks
-from .stack import StackService
+from .stack import StackError, StackService
 
 log = logging.getLogger(__name__)
 
@@ -85,50 +93,18 @@ def _parse_last_event_id(raw: str | None) -> int:
         return 0
 
 
-def _ctx_publish(
-    ctx: ServerContext,
-    event_type: str,
-    payload: dict[str, Any],
-    *,
-    buffer: bool = True,
-) -> None:
-    """Broadcast an event to subscribers, optionally retaining it for
-    `Last-Event-ID` replay.
-
-    Shared by `ReviewServer.publish` and the session so a route-driven
-    result can fan out to other tabs without round-tripping through the
-    ReviewServer instance.
-
-    With ``buffer=False`` the frame is fanned out live but neither
-    retained nor assigned an event id (no ``id:`` line) — it never
-    advances a reconnecting client's `Last-Event-ID` cursor and is
-    never replayed. The console stream (Slice 2) publishes this way so
-    a mid-turn reload starts the conversation fresh.
-    """
-    with ctx.state_lock:
-        if buffer:
-            ev = _BufferedEvent(
-                id=ctx.next_event_id,
-                event_type=event_type,
-                payload=payload,
-            )
-            ctx.next_event_id += 1
-            ctx.buffer.append(ev)
-            if len(ctx.buffer) > _BUFFER_CAP:
-                del ctx.buffer[: len(ctx.buffer) - _BUFFER_CAP]
-        else:
-            ev = _BufferedEvent(id=None, event_type=event_type, payload=payload)
-        subs = list(ctx.subscribers)
-    for q in subs:
-        q.put(ev)
-
-
-#: Upper bound on the replay buffer. A 200-hunk PR emits ~200 hunk
-#: events plus overview/done; even at a few KB per event the buffer
+#: Upper bound on a channel's replay buffer. A 200-hunk PR emits ~200
+#: hunk events plus overview/done; even at a few KB per event the buffer
 #: stays well under a megabyte. Anything beyond this cap drops the
 #: oldest entries, which is fine — the buffer is a reconnect safety
 #: net, not durable history.
 _BUFFER_CAP = 2000
+
+#: A layer's mount: `/pr/<n>`, matched as a whole path segment.
+_MOUNT_RE = re.compile(r"/pr/(\d+)(?=/|$)")
+
+#: The placeholder `index.html` carries for the session endpoint.
+_ENDPOINT_META = '<meta name="scr-session-endpoint" content="">'
 
 
 @dataclass
@@ -144,30 +120,104 @@ class _BufferedEvent:
 
 
 @dataclass
-class ServerContext:
-    """What a request handler needs that isn't the [[review-session]].
+class Channel:
+    """One mount's SSE fan-out: its subscribers and replay buffer.
 
-    The session holds the review; this holds the transport's own state —
-    the idle clock, the shutdown latch, and the SSE fan-out — plus the
-    viewer preference store, which is the reader's rather than the
-    review's and so belongs to neither. Subscribers
-    and `buffer` are mutated by both publishing threads and
-    request-handling threads; the single ``state_lock`` covers both so a
-    reconnecting client sees a consistent snapshot (replay-then-subscribe
-    is atomic w.r.t. concurrent publishes).
+    Subscribers and `buffer` are mutated by publishing threads and
+    request-handling threads; ``state_lock`` covers both so a
+    reconnecting client sees a consistent snapshot (replay-then-
+    subscribe is atomic w.r.t. concurrent publishes).
     """
 
-    session: ReviewSession
-    done_event: threading.Event
-    prefs: PrefsStore
-    #: The server's own record — what `server.json` holds and `/health`
-    #: answers. Set by `ReviewServer.start`, once the port is known.
-    info: stream.ServerInfo | None = None
-    last_activity: float = 0.0
     subscribers: list[queue.Queue] = field(default_factory=list)
     buffer: list[_BufferedEvent] = field(default_factory=list)
     next_event_id: int = 1
     state_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def publish(self, event_type: str, payload: dict[str, Any], *, buffer: bool = True) -> None:
+        """Broadcast an event to subscribers, optionally retaining it for
+        `Last-Event-ID` replay.
+
+        With ``buffer=False`` the frame is fanned out live but neither
+        retained nor assigned an event id (no ``id:`` line) — it never
+        advances a reconnecting client's `Last-Event-ID` cursor and is
+        never replayed. The console stream publishes this way so a
+        mid-turn reload starts the conversation fresh.
+        """
+        with self.state_lock:
+            if buffer:
+                ev = _BufferedEvent(id=self.next_event_id, event_type=event_type, payload=payload)
+                self.next_event_id += 1
+                self.buffer.append(ev)
+                if len(self.buffer) > _BUFFER_CAP:
+                    del self.buffer[: len(self.buffer) - _BUFFER_CAP]
+            else:
+                ev = _BufferedEvent(id=None, event_type=event_type, payload=payload)
+            subs = list(self.subscribers)
+        for q in subs:
+            q.put(ev)
+
+    def viewers(self) -> int:
+        """How many viewers hold an open SSE stream."""
+        with self.state_lock:
+            return len(self.subscribers)
+
+    def close(self) -> None:
+        """Release every parked SSE handler thread."""
+        with self.state_lock:
+            subs = list(self.subscribers)
+        for q in subs:
+            q.put(_CLOSE)
+
+
+@dataclass
+class Mount:
+    """A session at a path prefix (`""` for the root), with its channel."""
+
+    prefix: str
+    session: ReviewSession
+    channel: Channel
+
+
+@dataclass
+class ServerContext:
+    """What a request handler needs besides the mounted sessions'
+    operations: the mounts, the idle clock, the shutdown latch, the
+    stack routes, and the viewer preference store, which is the reader's
+    rather than the review's and so belongs to no session.
+    """
+
+    done_event: threading.Event
+    prefs: PrefsStore
+    #: The stack routes, on a stack's server; None elsewhere.
+    stack: StackService | None = None
+    #: The server's own record — what the stack record and a single-run
+    #: `server.json` hold and root `/health` answers. Set by
+    #: `ReviewServer.start`, once the port is known.
+    info: stream.ServerInfo | None = None
+    last_activity: float = 0.0
+    mounts: dict[str, Mount] = field(default_factory=dict)
+    #: Where a stack server's root sends a browser: the first layer opened.
+    landing: str | None = None
+    mounts_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def mount_at(self, prefix: str) -> Mount | None:
+        with self.mounts_lock:
+            return self.mounts.get(prefix)
+
+    def all_mounts(self) -> list[Mount]:
+        with self.mounts_lock:
+            return list(self.mounts.values())
+
+    def publish_all(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Fan an event out live on every mount's channel, unbuffered.
+
+        Server-wide events are snapshots of the stack, which a tab
+        fetches fresh when it loads; replayed to a later tab, one would
+        overwrite that fresher fetch.
+        """
+        for mount in self.all_mounts():
+            mount.channel.publish(event_type, payload, buffer=False)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -238,36 +288,79 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": f"invalid json: {e}"})
             return None
 
+    # --- mounts ---------------------------------------------------------
+
+    #: The mount the current request addresses; set by `_resolve`.
+    _mount: Mount
+
+    def _resolve(self, raw: str) -> str | None:
+        """Find the mount `raw` addresses and return the path within it,
+        or answer (404, or a stack server's root redirect) and return None.
+        """
+        m = _MOUNT_RE.match(raw)
+        if m is not None:
+            mount = self.ctx.mount_at(m.group(0))
+            if mount is None:
+                self._json(404, {"error": f"#{m.group(1)} is not open on this server; open it from the layer picker"})
+                return None
+            self._mount = mount
+            return raw[m.end() :] or "/"
+        mount = self.ctx.mount_at("")
+        if mount is None:
+            landing = self.ctx.landing
+            if landing is not None and raw in ("/", "/index.html"):
+                self._redirect(landing + "/")
+            else:
+                self._json(404, {"error": "not found"})
+            return None
+        self._mount = mount
+        return raw
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     # --- routes ---------------------------------------------------------
 
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0]
-        if path == "/health":
+        raw = self.path.split("?", 1)[0]
+        if raw == "/health":
             # Not a touch: `scr runs ps` probing a server must not hold
             # its idle clock.
-            self._json(200, self._health())
+            self._json(200, self._health(self.ctx.mount_at("")))
+            return
+        if raw.startswith("/static/"):
+            self._touch()
+            self._serve_static(raw[len("/static/") :])
+            return
+        if raw == "/stack":
+            self._touch()
+            self._dispatch(lambda: self._require_stack().read())
+            return
+        path = self._resolve(raw)
+        if path is None:
+            return
+        if path == "/health":
+            self._json(200, self._health(self._mount))
             return
         self._touch()
+        session = self._mount.session
         if path in ("/", "/index.html"):
-            self._serve_asset("index.html", "text/html; charset=utf-8")
-            return
-        if path.startswith("/static/"):
-            self._serve_static(path[len("/static/") :])
+            self._serve_index(self._mount.prefix)
             return
         if path == "/data.json":
-            self._json(200, self.ctx.session.data_json())
+            self._json(200, session.data_json())
             return
         if path == "/file-text":
             self._handle_file_text()
             return
         if path == "/comments":
-            self._json(200, {"comments": [c.model_dump() for c in self.ctx.session.store.all()]})
+            self._json(200, {"comments": [c.model_dump() for c in session.store.all()]})
             return
         if path == "/explainer":
-            self._dispatch(self.ctx.session.get_explainer)
-            return
-        if path == "/stack":
-            self._dispatch(self.ctx.session.stack_read)
+            self._dispatch(session.get_explainer)
             return
         if path == "/prefs":
             self._dispatch(self.ctx.prefs.read)
@@ -280,23 +373,52 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not found"})
 
-    def _health(self) -> dict[str, Any]:
+    def _require_stack(self) -> StackService:
+        if self.ctx.stack is None:
+            raise StackError(404, "this server is not serving a GitHub stack")
+        return self.ctx.stack
+
+    def _health(self, mount: Mount | None) -> dict[str, Any]:
         """`GET /health`: the server's record plus what it is doing now —
         whether a `--wait` is attached and how many viewer tabs hold an
         SSE stream. The one route a client can ask a live server what
         build it is.
+
+        Under a mount (or at the root of a single-run server) the answer
+        is that session's, with the mount's URL; at a stack server's
+        root, the server's, across every mount.
         """
         info = self.ctx.info
         if info is None:
             raise RuntimeError("the server answered before start() recorded it")
-        with self.ctx.state_lock:
-            viewers = len(self.ctx.subscribers)
+        if mount is not None:
+            return {
+                **info.to_json(),
+                "url": info.url + mount.prefix,
+                "run_id": mount.session.run_dir.slug,
+                "listening": mount.session.listening,
+                "viewers": mount.channel.viewers(),
+            }
+        mounts = self.ctx.all_mounts()
         return {
             **info.to_json(),
-            "run_id": self.ctx.session.run_dir.slug,
-            "listening": self.ctx.session.listening,
-            "viewers": viewers,
+            "run_id": None,
+            "mounts": [m.prefix for m in mounts],
+            "listening": any(m.session.listening for m in mounts),
+            "viewers": sum(m.channel.viewers() for m in mounts),
         }
+
+    def _serve_index(self, prefix: str) -> None:
+        """The viewer page, its session endpoint set to the mount."""
+        try:
+            body = static.resolve_asset("index.html").read_text(encoding="utf-8")
+        except (FileNotFoundError, OSError) as e:
+            self._json(500, {"error": str(e)})
+            return
+        if _ENDPOINT_META not in body:
+            raise RuntimeError("index.html has no scr-session-endpoint placeholder")
+        page = body.replace(_ENDPOINT_META, f'<meta name="scr-session-endpoint" content="{prefix}">')
+        self._text(200, "text/html; charset=utf-8", page.encode("utf-8"))
 
     def _handle_wait(self) -> None:
         """`GET /wait?timeout=S` — Claude's end of the stream: block up to
@@ -315,7 +437,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "timeout must be a number of seconds"})
             return
         timeout = min(timeout, _WAIT_MAX_TIMEOUT)
-        self._dispatch(lambda: self.ctx.session.wait_for_batch(timeout=timeout))
+        self._dispatch(lambda: self._mount.session.wait_for_batch(timeout=timeout))
 
     #: Whitelist of asset basenames that may be served via /static/.
     #: Keeps the route from doubling as a generic file-read primitive
@@ -379,9 +501,10 @@ class _Handler(BaseHTTPRequestHandler):
         # Snapshot the replay slice and register the subscriber under a
         # single lock acquisition so a publish racing this connect can't
         # land an event that's neither in the replay nor in the queue.
-        with self.ctx.state_lock:
-            replay = [ev for ev in self.ctx.buffer if ev.id is not None and ev.id > last_id]
-            self.ctx.subscribers.append(q)
+        channel = self._mount.channel
+        with channel.state_lock:
+            replay = [ev for ev in channel.buffer if ev.id is not None and ev.id > last_id]
+            channel.subscribers.append(q)
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -411,9 +534,9 @@ class _Handler(BaseHTTPRequestHandler):
                 if not self._write_event(ev):
                     return
         finally:
-            with self.ctx.state_lock:
+            with channel.state_lock:
                 with contextlib.suppress(ValueError):
-                    self.ctx.subscribers.remove(q)
+                    channel.subscribers.remove(q)
 
     def _write_event(self, ev: _BufferedEvent) -> bool:
         body = json.dumps(ev.payload, ensure_ascii=False)
@@ -431,76 +554,85 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._touch()
-        path = self.path.split("?", 1)[0]
+        raw = self.path.split("?", 1)[0]
+        if raw == "/stack":
+            self._dispatch(self._generate_stack)
+            return
+        if raw.startswith(_STACK_OPEN_PREFIX):
+            raw_pr = raw[len(_STACK_OPEN_PREFIX) :]
+            if not raw_pr.isdigit():
+                self._json(400, {"error": f"not a PR number: {raw_pr!r}"})
+                return
+            self._dispatch(lambda: self._require_stack().open_layer(int(raw_pr)))
+            return
+        if raw == "/exit":
+            # Respond BEFORE signalling shutdown so the caller's fetch resolves.
+            self._json(200, {"ok": True})
+            # Defer the event set slightly so the response flushes.
+            threading.Thread(target=self._signal_done, daemon=True).start()
+            return
+        path = self._resolve(raw)
+        if path is None:
+            return
+        session = self._mount.session
         if path == "/comments":
             payload = self._body()
             if payload is not None:
-                self._dispatch(lambda: self.ctx.session.upsert_comment(payload))
+                self._dispatch(lambda: session.upsert_comment(payload))
             return
         if path == "/comments/send-all":
-            self._dispatch(self.ctx.session.send_all)
+            self._dispatch(session.send_all)
             return
         if path == "/comments/retry":
-            self._dispatch(self.ctx.session.retry_deliveries)
+            self._dispatch(session.retry_deliveries)
             return
         if path == "/reconcile":
-            self._dispatch(self.ctx.session.reconcile)
+            self._dispatch(session.reconcile)
             return
         if path == "/submit":
             payload = self._body()
             if payload is not None:
-                self._dispatch(lambda: self.ctx.session.submit(payload))
+                self._dispatch(lambda: session.submit(payload))
             return
         comment_action = _COMMENT_ACTION_RE.fullmatch(path)
         if comment_action is not None:
             self._handle_comment_action(comment_action["id"], comment_action["action"])
             return
-        if path == "/exit":
-            # Respond BEFORE signalling shutdown so the caller's fetch resolves.
-            self._json(200, {"ok": True, "count": len(self.ctx.session.store.all())})
-            # Defer the event set slightly so the response flushes.
-            threading.Thread(target=self._signal_done, daemon=True).start()
-            return
         if path == "/fold-summary":
             payload = self._body()
             if payload is not None:
-                self._dispatch(lambda: self.ctx.session.fold_summary(payload))
+                self._dispatch(lambda: session.fold_summary(payload))
             return
         if path == "/console/ask":
             payload = self._body()
             if payload is not None:
                 self._dispatch(
-                    lambda: {"ok": True, "console_id": self.ctx.session.console_turn(payload)},
+                    lambda: {"ok": True, "console_id": session.console_turn(payload)},
                     ok=202,
                 )
             return
-        if path == "/stack":
-            self._dispatch(self.ctx.session.stack_generate)
-            return
-        if path.startswith(_STACK_OPEN_PREFIX):
-            raw_pr = path[len(_STACK_OPEN_PREFIX) :]
-            self._dispatch(lambda: self.ctx.session.stack_open(raw_pr))
-            return
         if path == "/explainer/skeleton":
-            self._dispatch(self.ctx.session.explainer_skeleton)
+            self._dispatch(session.explainer_skeleton)
             return
         if path.startswith(_EXPLAINER_SECTION_PREFIX):
             section_id = path[len(_EXPLAINER_SECTION_PREFIX) :]
-            self._dispatch(lambda: self.ctx.session.explainer_section(section_id))
+            self._dispatch(lambda: session.explainer_section(section_id))
             return
         if path == "/console/cancel":
-            self.ctx.session.console_cancel()
+            session.console_cancel()
             self._json(200, {"ok": True})
             return
         if path == "/console/reset":
-            self.ctx.session.console_reset()
+            session.console_reset()
             self._json(200, {"ok": True})
             return
         self._json(404, {"error": "not found"})
 
     def do_PATCH(self) -> None:
         self._touch()
-        path = self.path.split("?", 1)[0]
+        path = self._resolve(self.path.split("?", 1)[0])
+        if path is None:
+            return
         if path == "/prefs":
             # A partial object merged into the file, so PATCH rather than
             # PUT: the viewer sends the one key a gesture changed.
@@ -512,10 +644,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         self._touch()
-        path = self.path.split("?", 1)[0]
+        path = self._resolve(self.path.split("?", 1)[0])
+        if path is None:
+            return
         if path.startswith("/comments/"):
             comment_id = urllib.parse.unquote(path[len("/comments/") :])
-            self._dispatch(lambda: self.ctx.session.delete_comment(comment_id))
+            session = self._mount.session
+            self._dispatch(lambda: session.delete_comment(comment_id))
             return
         self._json(404, {"error": "not found"})
 
@@ -524,7 +659,7 @@ class _Handler(BaseHTTPRequestHandler):
         segment, so decoding it is the transport's job.
         """
         comment_id = urllib.parse.unquote(raw_id)
-        session = self.ctx.session
+        session = self._mount.session
         if action == "send":
             self._dispatch(lambda: session.send_comment(comment_id))
         elif action == "resolve":
@@ -546,7 +681,16 @@ class _Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._json(400, {"error": "file_idx must be an integer"})
             return
-        self._dispatch(lambda: self.ctx.session.file_text(file_idx))
+        session = self._mount.session
+        self._dispatch(lambda: session.file_text(file_idx))
+
+    def _generate_stack(self) -> dict[str, Any]:
+        """`POST /stack`: write the document and fan it out to every tab
+        of every layer.
+        """
+        payload = self._require_stack().generate()
+        self.ctx.publish_all("stack", payload)
+        return payload
 
     def _signal_done(self) -> None:
         time.sleep(0.05)
@@ -590,13 +734,15 @@ class _ReviewHTTPServer(ThreadingHTTPServer):
 class ReviewServer:
     """Thin wrapper over :class:`ThreadingHTTPServer`.
 
-    Owns the socket, the SSE fan-out and the idle clock; the review
-    itself lives on :attr:`session`, which is also what callers reach
-    for to attach tasks.
+    Owns the socket, the mounts and their SSE channels, and the idle
+    clock. Constructed with a `run_dir`, it is a single-run server: that
+    run's session is mounted at the root and is :attr:`session`.
+    Constructed without one and with `stack`, it is a stack's server:
+    layers are mounted with :meth:`mount` as they are opened.
 
     Usage:
 
-    >>> srv = ReviewServer(run_dir=..., viewer_json=...)
+    >>> srv = ReviewServer(run_dir=..., viewer_json=..., counterpart=..., argv=...)
     >>> srv.start()
     >>> url = srv.url()
     >>> srv.wait_until_done(timeout=3600)
@@ -606,10 +752,10 @@ class ReviewServer:
     def __init__(
         self,
         *,
-        run_dir: paths.RunDir,
-        viewer_json: dict[str, Any],
         counterpart: Counterpart,
         argv: Sequence[str],
+        run_dir: paths.RunDir | None = None,
+        viewer_json: dict[str, Any] | None = None,
         github: ReviewSink | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -621,38 +767,84 @@ class ReviewServer:
         """`argv` is what `scr runs restart` re-executes (after the program
         name) to bring this server back — the serving process's own
         arguments, `--serve-run` included.
+
+        Raises:
+            ValueError: `run_dir` and `viewer_json` not given together,
+                or neither a run nor a stack to serve.
         """
-        self.run_dir = run_dir
+        if (run_dir is None) != (viewer_json is None):
+            raise ValueError("run_dir and viewer_json come together")
+        if run_dir is None and stack is None:
+            raise ValueError("a server serves a run, a stack, or both")
         self.done_event = threading.Event()
         self._counterpart: Counterpart = counterpart
         self._argv = tuple(argv)
-
-        def publish(event_type: str, payload: dict[str, Any], *, buffer: bool = True) -> None:
-            # Reads self.ctx at call time: the context needs the session
-            # to exist, and the session needs somewhere to publish.
-            _ctx_publish(self.ctx, event_type, payload, buffer=buffer)
-
-        self.session = ReviewSession(
-            run_dir=run_dir,
-            viewer_json=viewer_json,
-            store=CommentStore(run_dir.comments),
-            publish=publish,
-            counterpart=counterpart,
-            github=github,
-            debug=debug,
-            explainer_enabled=explainer,
-            stack=stack,
-        )
+        self._debug = debug
         self.ctx = ServerContext(
-            session=self.session,
             done_event=self.done_event,
             prefs=PrefsStore(prefs_path if prefs_path is not None else paths.default_viewer_prefs_path()),
+            stack=stack,
             last_activity=time.time(),
         )
+        self._root: ReviewSession | None = None
+        if run_dir is not None and viewer_json is not None:
+            self._root = self.mount("", run_dir=run_dir, viewer_json=viewer_json, github=github, explainer=explainer)
         self._host = host
         self._port = port
         self._httpd: _ReviewHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    def mount(
+        self,
+        prefix: str,
+        *,
+        run_dir: paths.RunDir,
+        viewer_json: dict[str, Any],
+        github: ReviewSink | None = None,
+        explainer: bool = False,
+    ) -> ReviewSession:
+        """Mount a session for `run_dir` at `prefix` (`""` or `/pr/<n>`)
+        and return it. The first mount on a stack's server is where its
+        root redirects.
+
+        Raises:
+            ValueError: something is already mounted at `prefix`.
+        """
+        channel = Channel()
+        session = ReviewSession(
+            run_dir=run_dir,
+            viewer_json=viewer_json,
+            store=CommentStore(run_dir.comments),
+            publish=channel.publish,
+            counterpart=self._counterpart,
+            github=github,
+            debug=self._debug,
+            explainer_enabled=explainer,
+            stack=self.ctx.stack is not None,
+        )
+        with self.ctx.mounts_lock:
+            if prefix in self.ctx.mounts:
+                raise ValueError(f"a session is already mounted at {prefix!r}")
+            self.ctx.mounts[prefix] = Mount(prefix=prefix, session=session, channel=channel)
+            if self.ctx.landing is None and prefix:
+                self.ctx.landing = prefix
+        return session
+
+    def mounted(self, prefix: str) -> ReviewSession | None:
+        """The session at `prefix`, if one is mounted."""
+        mount = self.ctx.mount_at(prefix)
+        return None if mount is None else mount.session
+
+    @property
+    def session(self) -> ReviewSession:
+        """A single-run server's session.
+
+        Raises:
+            RuntimeError: this is a stack's server, with no root session.
+        """
+        if self._root is None:
+            raise RuntimeError("a stack's server has no root session; see mounted()")
+        return self._root
 
     def start(self) -> None:
         ctx = self.ctx
@@ -698,20 +890,30 @@ class ReviewServer:
         """The bound port — the kernel's pick once `start()` has run."""
         return self._port
 
-    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
-        """Broadcast an SSE event to every connected /events client and
-        append it to the replay buffer.
+    def publish(self, event_type: str, payload: dict[str, Any], *, prefix: str = "") -> None:
+        """Broadcast an SSE event to every /events client of the mount at
+        `prefix` and append it to that channel's replay buffer.
 
         Caller-thread-safe and non-blocking — each subscriber has its
-        own queue. Disconnected clients drain themselves at the
-        handler-thread side; the snapshot taken inside the lock is just
-        to avoid holding it while putting onto queues.
+        own queue.
+
+        Raises:
+            KeyError: nothing is mounted at `prefix`.
         """
-        _ctx_publish(self.ctx, event_type, payload)
+        mount = self.ctx.mount_at(prefix)
+        if mount is None:
+            raise KeyError(f"nothing is mounted at {prefix!r}")
+        mount.channel.publish(event_type, payload)
+
+    def publish_all(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Broadcast an SSE event live on every mount's channel — see
+        :meth:`ServerContext.publish_all`.
+        """
+        self.ctx.publish_all(event_type, payload)
 
     def attach(self, tasks: ServerTasks, viewer_json: dict[str, Any]) -> None:
-        """Hand the augmented diff and its tasks to the session — see
-        :meth:`ReviewSession.attach`.
+        """Hand the augmented diff and its tasks to the root session —
+        see :meth:`ReviewSession.attach`.
         """
         self.session.attach(tasks, viewer_json)
 
@@ -725,13 +927,14 @@ class ReviewServer:
         """Block until /exit fires or the server sits idle for ``timeout``
         seconds. Returns True on clean exit, False on the idle timeout.
 
-        Idle means three things at once: no request has been handled
-        (``ctx.last_activity``, set by every route), no viewer is holding
-        an SSE stream open, and no `--wait` is attached. An open tab is
-        attention, so a reviewer reading for an hour without clicking
-        anything is never cut off; a closed tab — or one Chrome froze
-        until its socket dropped — starts the countdown, unless Claude is
-        still listening for what the reviewer sent.
+        Idle means three things at once, across every mount: no request
+        has been handled (``ctx.last_activity``, set by every route), no
+        viewer is holding an SSE stream open, and no `--wait` is
+        attached. An open tab is attention, so a reviewer reading for an
+        hour without clicking anything is never cut off; a closed tab —
+        or one Chrome froze until its socket dropped — starts the
+        countdown, unless Claude is still listening for what the
+        reviewer sent.
         """
         # The later of the last handled request and the last poll that
         # saw a viewer or a listener. Carrying the observation forward is
@@ -739,7 +942,8 @@ class ReviewServer:
         # whenever that tab last made a request.
         last_seen = self.ctx.last_activity
         while not self.done_event.is_set():
-            if self._connected_viewers() or self.session.listening:
+            mounts = self.ctx.all_mounts()
+            if any(m.channel.viewers() or m.session.listening for m in mounts):
                 last_seen = time.time()
             last_seen = max(last_seen, self.ctx.last_activity)
             idle = time.time() - last_seen
@@ -751,24 +955,15 @@ class ReviewServer:
                 on_poll()
         return True
 
-    def _connected_viewers(self) -> int:
-        """How many viewers hold an open SSE stream. Read under
-        ``state_lock``, which the handler threads take to (un)register.
-        """
-        with self.ctx.state_lock:
-            return len(self.ctx.subscribers)
-
     def stop(self) -> None:
         # Wake any SSE handler threads parked on their queue so they
         # return out of ``_stream_events`` before we tear down the
         # socket — otherwise ``server_close`` can race the still-open
         # connections and the process pins on the daemon threads. A
-        # `/wait` parked in the session returns `ended` the same way.
-        self.session.close()
-        with self.ctx.state_lock:
-            subs = list(self.ctx.subscribers)
-        for q in subs:
-            q.put(_CLOSE)
+        # `/wait` parked in a session returns `ended` the same way.
+        for mount in self.ctx.all_mounts():
+            mount.session.close()
+            mount.channel.close()
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()

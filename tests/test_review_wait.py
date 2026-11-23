@@ -228,8 +228,8 @@ def test_reply_adds_a_claude_entry_to_the_thread(server, run_dir: paths.RunDir, 
     assert reply.author == "claude" and reply.in_reply_to_id == "c1" and reply.body == "Because two."
     assert (reply.file, reply.side, reply.line) == ("a.py", "new", 2)
     # Fanned out live, so the open tab shows it without a reload.
-    with server.ctx.state_lock:
-        frames = [(ev.event_type, ev.payload) for ev in server.ctx.buffer]
+    with server.ctx.mounts[""].channel.state_lock:
+        frames = [(ev.event_type, ev.payload) for ev in server.ctx.mounts[""].channel.buffer]
     assert [p["id"] for t, p in frames if t == "comment" and p["source"] == "claude"] == [reply.id]
 
 

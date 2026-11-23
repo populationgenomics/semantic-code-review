@@ -1,14 +1,18 @@
 """The `scr pr` command: resolve a PR, materialise its run, detach the
 review server.
 
-Preflights ``gh``, resolves the PR number (picker, explicit, or a layer
-of a GitHub stack),
-materialises the [[run-directory]] and hands it to `runner.detach_server`,
-which spawns the server as a detached child and prints the viewer's URL
-and the run id (ADR 0009). The child — `scr pr … --serve-run <slug>` —
-serves with GitHub as the [[counterpart]]: Sends go into the reviewer's
-[[pending-review]] and Submit publishes it, all from the browser. Nothing
-comes back to this process: it has returned by then.
+Preflights ``gh``, resolves the PR number (picker, explicit, or the
+lowest open layer of a GitHub stack), materialises the [[run-directory]]
+and hands it to `runner.detach_server`, which spawns the server as a
+detached child and prints the viewer's URL and the run id (ADR 0009).
+The child — `scr pr … --serve-run <slug>` — serves with GitHub as the
+[[counterpart]]: Sends go into the reviewer's [[pending-review]] and
+Submit publishes it, all from the browser. Nothing comes back to this
+process: it has returned by then.
+
+A PR in a GitHub stack is served by its stack's server instead
+(`stack_server`, ADR 0010): one process for every layer opened, reached
+through `servers.ensure_stack_layer`.
 
 The flow uses plain ``sys.stderr`` / ``sys.stdout`` for I/O so it's
 testable without a Typer dependency. ``cli/pr.py`` is the CLI wrapper
@@ -19,21 +23,22 @@ that builds a :class:`PrFlowOptions` from command-line args and calls
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 import sys
+import webbrowser
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from .. import paths
-from ..augment import stack_doc_schema
-from ..augment.prompts import PROMPT_VERSION
-from ..cache.store import CacheStore
-from ..fetch import GhFetchError, github_stack, materialize_github_pr_run, preflight_gh
+from ..fetch import GhFetchError, materialize_github_pr_run, preflight_gh
 from ..fetch.github_stack import fetch_stack
-from . import pending_review, runner
+from . import pending_review, runner, servers, stack_server
+from . import stack as stack_routes
 from .config import ReviewConfig
-from .github import GhError, OpenPR, list_review_requested_prs, pick_pr_interactive
-from .stack import StackGenerator, StackService
+from .github import GhError, list_review_requested_prs, pick_pr_interactive
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -67,7 +72,8 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
           (with `foreground`, begins with them, and the session has ended).
       1 — graceful user-abort: no PR picked.
       2 — error condition: missing ``gh``, fetch failed, a stack with no
-          open PRs, or the server did not start (its log is printed).
+          open PRs, or the server did not start (its log is printed) or
+          would not open the layer.
     """
     try:
         preflight_gh()
@@ -97,6 +103,8 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
     # settles its own: a bad committed config then fails this command
     # rather than a child whose log the user has to read.
     cfg = opts.config_for(run_dir)
+    if meta.get("stack") is not None:
+        return _serve_layer(run_dir, int(meta["number"]), opts, cfg, argv=argv, foreground=foreground)
     if foreground:
         return runner.serve_foreground(
             run_dir,
@@ -104,58 +112,60 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
             argv=argv,
             program="scr pr",
             github=pending_review.for_run(run_dir),
-            stack_for=_stack_for(run_dir, cfg),
         )
     return runner.detach_server(run_dir, cfg, argv=argv, program="scr pr")
 
 
-def serve_pr_run(run_dir: paths.RunDir, cfg: ReviewConfig, *, argv: Sequence[str]) -> int:
+def _serve_layer(
+    run_dir: paths.RunDir,
+    number: int,
+    opts: PrFlowOptions,
+    cfg: ReviewConfig,
+    *,
+    argv: Sequence[str],
+    foreground: bool,
+) -> int:
+    """Serve a stacked PR on its stack's server (ADR 0010)."""
+    if foreground:
+        return stack_server.serve_stack_foreground(run_dir, opts.config_for, cfg, argv=argv)
+    stack_number = stack_routes.stack_number_of_run(run_dir)
+    assert stack_number is not None  # the caller checked meta.json's stack
+    record = stack_routes.server_record_path(opts.runs_root, opts.repo, stack_number)
+    served = servers.ensure_stack_layer(
+        run_dir, number, record, runner.serve_argv(argv, cfg, run_dir), program="scr pr"
+    )
+    if served is None:
+        return 2
+    if served.opened_on_running and cfg.open_browser:
+        try:
+            webbrowser.open(served.url)
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not open browser: %s", e)
+    runner.print_run_id(run_dir, served.url)
+    return 0
+
+
+def serve_pr_run(
+    run_dir: paths.RunDir, config_for: Callable[[paths.RunDir], ReviewConfig], *, argv: Sequence[str]
+) -> int:
     """The detached server for a PR run: what `scr pr --serve-run` runs.
     GitHub is the counterpart; the pending review is read off the run's
     `meta.json`. `argv` is this process's own arguments, recorded for
-    `scr runs restart`.
+    `scr runs restart`. A stacked PR's run starts its stack's server
+    (`stack_server.serve_stack`), which reads each layer's settings with
+    `config_for`.
     """
     if not run_dir.meta.exists():
         _err(f"scr pr: {run_dir.path} is not a run directory")
         return 2
+    if stack_routes.stack_number_of_run(run_dir) is not None:
+        return stack_server.serve_stack(run_dir, config_for, argv=argv)
     try:
         sink = pending_review.for_run(run_dir)
     except ValueError as e:
         _err(f"scr pr: {e}")
         return 2
-    return runner.serve_run(run_dir, cfg, argv=argv, github=sink, stack_for=_stack_for(run_dir, cfg))
-
-
-def _stack_for(run_dir: paths.RunDir, cfg: ReviewConfig) -> Callable[[Sequence[str]], StackService | None]:
-    """The stack routes for a PR run, built from the serving argv: None
-    when the PR is in no stack, and no generator without an LLM backend.
-    """
-    generate = _stack_generator(run_dir, cfg) if cfg.augment else None
-    return lambda serving_argv: StackService.for_run(run_dir, argv=serving_argv, generate=generate)
-
-
-def _stack_generator(run_dir: paths.RunDir, cfg: ReviewConfig) -> StackGenerator:
-    client = cfg.client
-    if client is None:
-        raise ValueError("an augmenting review has no LLM backend")
-    cache = None if cfg.no_cache else CacheStore(root=cfg.cache_dir, prompt_version=PROMPT_VERSION)
-
-    async def generate(
-        stack: github_stack.PrStack, sources: Sequence[github_stack.LayerSource]
-    ) -> stack_doc_schema.StackDocument:
-        # Lazy: keeps pydantic-ai off the `--no-augment` path.
-        from ..augment import stack_doc as pass_
-
-        return await pass_.generate_stack_document(
-            client,
-            stack=stack,
-            sources=sources,
-            model=cfg.model,
-            cache=cache,
-            trace_path=run_dir.trace / "stack-document.json",
-        )
-
-    return generate
+    return runner.serve_run(run_dir, config_for(run_dir), argv=argv, github=sink)
 
 
 def _resolve_pr_number(repo: str) -> tuple[int | None, int | None]:
@@ -187,8 +197,9 @@ def _resolve_pr_number(repo: str) -> tuple[int | None, int | None]:
 
 
 def _resolve_stack_layer(repo: str, number: int) -> tuple[int | None, int | None]:
-    """Map `number` to a PR: itself when it isn't a stack, else an open
-    layer of the stack, picked bottom to top.
+    """Map `number` to a PR: itself when it isn't a stack, else the
+    stack's lowest open layer — the viewer's layer picker reaches the
+    rest.
 
     Returns ``(exit_code, number)`` like `_resolve_pr_number`.
     """
@@ -203,16 +214,12 @@ def _resolve_stack_layer(repo: str, number: int) -> tuple[int | None, int | None
     if not layers:
         _err(f"scr pr: stack #{number} in {repo} has no open PRs")
         return 2, None
-    if len(layers) == 1:
-        _err(f"scr pr: reviewing {repo}#{layers[0].number}, the one open PR of stack #{number} — {layers[0].title}")
-        return None, layers[0].number
-    picked = pick_pr_interactive(
-        f"Open PRs of stack #{number} in {repo}, bottom to top", [OpenPR.from_stack_layer(layer) for layer in layers]
+    first = layers[0]
+    _err(
+        f"scr pr: stack #{number} in {repo} — opening #{first.number}, the lowest of its {len(layers)} open PRs"
+        f" — {first.title}"
     )
-    if picked is None:
-        _err(f"scr pr: no PR selected; pass one of stack #{number}'s PR numbers to review it directly")
-        return 1, None
-    return None, picked
+    return None, first.number
 
 
 def _err(msg: str) -> None:

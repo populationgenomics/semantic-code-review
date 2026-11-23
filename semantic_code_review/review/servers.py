@@ -125,36 +125,53 @@ def probe(info: stream.ServerInfo) -> Probe:
 
 
 def stop(run_dir: paths.RunDir, info: stream.ServerInfo, *, grace: float = STOP_GRACE) -> bool:
-    """Stop the server recorded for `run_dir`: SIGTERM, wait up to
-    `grace` seconds for it to remove `server.json`, then SIGKILL and
-    remove the record ourselves. A record whose pid is already gone is
-    removed.
+    """Stop the server recorded for `run_dir` — see `stop_record`."""
+    return stop_record(run_dir.server_json, info, grace=grace)
+
+
+def stop_record(record: pathlib.Path, info: stream.ServerInfo, *, grace: float = STOP_GRACE) -> bool:
+    """Stop the server `record` names: SIGTERM, wait up to `grace`
+    seconds for it to remove the record, then SIGKILL and remove the
+    record ourselves. A record whose pid is already gone is removed.
 
     Returns True when a process was stopped, False when none was running.
     """
     if not pid_alive(info.pid):
-        run_dir.server_json.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
         return False
     try:
         os.kill(info.pid, signal.SIGTERM)
     except ProcessLookupError:
-        run_dir.server_json.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
         return False
-    if _wait_for(lambda: not run_dir.server_json.exists(), timeout=grace):
+    if _wait_for(lambda: not record.exists(), timeout=grace):
         _wait_for(lambda: not pid_alive(info.pid), timeout=_KILL_GRACE)
         return True
     with contextlib.suppress(ProcessLookupError):
         os.kill(info.pid, signal.SIGKILL)
     _wait_for(lambda: not pid_alive(info.pid), timeout=_KILL_GRACE)
-    run_dir.server_json.unlink(missing_ok=True)
+    record.unlink(missing_ok=True)
     return True
 
 
 def clear_for(
     run_dir: paths.RunDir, *, this: identity.BuildIdentity, program: str, err: TextIO, reuse: bool = True
 ) -> stream.ServerInfo | None:
-    """The reuse rule. Look at the server `run_dir`'s record names and
-    either hand it back to be reused or clear the way for a new one.
+    """The reuse rule for the server holding `run_dir` — see `clear_record`."""
+    return clear_record(run_dir.server_json, this=this, program=program, err=err, reuse=reuse, holds="this run")
+
+
+def clear_record(
+    record: pathlib.Path,
+    *,
+    this: identity.BuildIdentity,
+    program: str,
+    err: TextIO,
+    reuse: bool = True,
+    holds: str,
+) -> stream.ServerInfo | None:
+    """The reuse rule. Look at the server `record` names and either hand
+    it back to be reused or clear the way for a new one.
 
     A record whose server is not running is removed. A running server
     of `this` build is reused (returned). A running server of another
@@ -162,28 +179,29 @@ def clear_for(
     server keeps serving the build it started from, so reusing it
     would serve stale code against a new CLI. With `reuse=False` a
     running server of this build is stopped too (`--foreground` takes
-    the run over). One line on `err` says what happened; None means the
+    the run over). One line on `err` says what happened, naming what the
+    server held as `holds` ("this run", "stack #190"); None means the
     way is clear.
     """
-    info = stream.read_server_info(run_dir)
+    info = stream.read_record(record)
     if info is None:
-        run_dir.server_json.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
         return None
     seen = probe(info)
     if not seen.running:
-        run_dir.server_json.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
         why = "is gone" if not seen.pid_alive else f"answers nothing at {info.url}"
-        err.write(f"{program}: removed a stale server.json (pid {info.pid} {why})\n")
+        err.write(f"{program}: removed a stale {record.name} (pid {info.pid} {why})\n")
         err.flush()
         return None
     if reuse and seen.is_build(this):
         return info
     if not reuse:
-        why = f"pid {info.pid} held this run"
+        why = f"pid {info.pid} held {holds}"
     else:
         why = f"pid {info.pid} was {describe_build(info)}, this is {this.version} at {this.package}"
-    stop(run_dir, info)
-    err.write(f"{program}: stopped the server holding this run: {why}\n")
+    stop_record(record, info)
+    err.write(f"{program}: stopped the server holding {holds}: {why}\n")
     err.flush()
     return None
 
@@ -312,6 +330,77 @@ def ensure_server(run_dir: paths.RunDir, child_argv: Sequence[str], *, program: 
     return info.url
 
 
+#: How long the invoking process waits for a running stack server to
+#: open a layer: it materialises the run (a git fetch) before answering.
+_OPEN_LAYER_TIMEOUT = 300.0
+
+
+@dataclasses.dataclass(frozen=True)
+class LayerServed:
+    """Where a stacked PR's layer is served, and whether a running stack
+    server was asked to open it (rather than already holding it, or a
+    new server starting with it open).
+    """
+
+    url: str
+    opened_on_running: bool
+
+
+def ensure_stack_layer(
+    run_dir: paths.RunDir, pr_number: int, record: pathlib.Path, child_argv: Sequence[str], *, program: str
+) -> LayerServed | None:
+    """Serve layer `pr_number` (`run_dir`) on its stack's server of this
+    build (ADR 0010): the layer's own record reused when that server
+    already has it open; else a running stack server, found by `record`,
+    asked to open it; else a stack server spawned from `child_argv`
+    (`--serve-run` form) with it open, and awaited. A stack server of
+    another build is stopped first. None when the layer could not be
+    served; why is on stderr.
+    """
+    this = identity.this_build()
+    existing = clear_for(run_dir, this=this, program=program, err=sys.stderr)
+    if existing is not None:
+        sys.stderr.write(f"{program}: the stack's server already has #{pr_number} open at {existing.url}\n")
+        sys.stderr.flush()
+        return LayerServed(url=existing.url, opened_on_running=False)
+    stack_server = clear_record(record, this=this, program=program, err=sys.stderr, holds="this stack")
+    if stack_server is not None:
+        path = _open_layer(stack_server, pr_number, program=program)
+        if path is None:
+            return None
+        sys.stderr.write(f"{program}: opened #{pr_number} on the stack's server at {stack_server.url}\n")
+        sys.stderr.flush()
+        return LayerServed(url=stack_server.url + path, opened_on_running=True)
+    child = spawn(run_dir, child_argv, cwd=os.getcwd())
+    info = await_server_info(run_dir, child)
+    if info is None:
+        sys.stderr.write(f"{program}: the review server did not start; its log is {run_dir.server_log}:\n")
+        sys.stderr.write(_tail(run_dir.server_log))
+        sys.stderr.flush()
+        return None
+    return LayerServed(url=info.url, opened_on_running=False)
+
+
+def _open_layer(info: stream.ServerInfo, pr_number: int, *, program: str) -> str | None:
+    """`POST /stack/open/<n>` to a running stack server: the layer's mount
+    path, or None with the server's refusal on stderr.
+    """
+    req = urllib.request.Request(info.url + f"/stack/open/{pr_number}", data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=_OPEN_LAYER_TIMEOUT) as r:
+            payload = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        sys.stderr.write(f"{program}: the stack's server would not open #{pr_number}: HTTP {e.code} {body}\n")
+        sys.stderr.flush()
+        return None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        sys.stderr.write(f"{program}: could not reach the stack's server at {info.url}: {e}\n")
+        sys.stderr.flush()
+        return None
+    return str(payload["path"])
+
+
 def _tail(path: pathlib.Path, lines: int = 20) -> str:
     try:
         return "".join(path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)[-lines:])
@@ -321,10 +410,10 @@ def _tail(path: pathlib.Path, lines: int = 20) -> str:
 
 def argv_serving(argv: Sequence[str], slug: str) -> list[str]:
     """A server's `argv` (`--serve-run` form) retargeted at the run `slug`
-    under the same runs root, every other option kept. How a layer's
-    server starts a sibling layer's (ADR 0010). The positional PR number
-    is left as it was: a `--serve-run` server reads its PR off the run's
-    `meta.json`, not its arguments.
+    under the same runs root, every other option kept: what a stack's
+    server records for each layer it mounts (ADR 0010). The positional
+    PR number is left as it was: a `--serve-run` server reads its PR off
+    the run's `meta.json`, not its arguments.
 
     Raises:
         ValueError: `argv` has no `--serve-run`.
@@ -361,13 +450,16 @@ __all__ = [
     "SERVE_RUN_FLAG",
     "STOP_GRACE",
     "CannotRestart",
+    "LayerServed",
     "Probe",
     "Recorded",
     "argv_serving",
     "await_server_info",
     "clear_for",
+    "clear_record",
     "describe_build",
     "ensure_server",
+    "ensure_stack_layer",
     "pid_alive",
     "probe",
     "probe_health",
@@ -375,4 +467,5 @@ __all__ = [
     "restart_argv",
     "spawn",
     "stop",
+    "stop_record",
 ]

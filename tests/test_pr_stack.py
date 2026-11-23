@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import pathlib
+
 import pytest
 
+from semantic_code_review import paths
 from semantic_code_review.fetch import github_stack
 from semantic_code_review.review import github as gh
-from semantic_code_review.review import pr_flow
+from semantic_code_review.review import pr_flow, servers
+from semantic_code_review.review.config import ReviewConfig
 
 
 def _stack(*layers: tuple[int, str]) -> github_stack.PrStack:
@@ -41,10 +46,10 @@ def test_a_number_that_is_not_a_stack_is_a_pr(monkeypatch, no_picker) -> None:
     assert pr_flow._resolve_stack_layer("o/r", 7) == (None, 7)
 
 
-def test_a_stack_with_one_open_pr_reviews_it(monkeypatch, no_picker, capsys) -> None:
-    monkeypatch.setattr(pr_flow, "fetch_stack", lambda _repo, _n: _stack((3, "merged"), (5, "open")))
-    assert pr_flow._resolve_stack_layer("o/r", 9) == (None, 5)
-    assert "o/r#5" in capsys.readouterr().err
+def test_a_stack_opens_at_its_lowest_open_pr(monkeypatch, no_picker, capsys) -> None:
+    monkeypatch.setattr(pr_flow, "fetch_stack", lambda _repo, _n: _stack((3, "merged"), (1, "open"), (5, "open")))
+    assert pr_flow._resolve_stack_layer("o/r", 9) == (None, 1)
+    assert "opening #1, the lowest of its 2 open PRs" in capsys.readouterr().err
 
 
 def test_a_stack_with_no_open_prs_is_an_error(monkeypatch, no_picker, capsys) -> None:
@@ -53,29 +58,55 @@ def test_a_stack_with_no_open_prs_is_an_error(monkeypatch, no_picker, capsys) ->
     assert "no open PRs" in capsys.readouterr().err
 
 
-def test_a_stack_offers_its_open_prs_bottom_to_top(monkeypatch) -> None:
-    monkeypatch.setattr(pr_flow, "fetch_stack", lambda _repo, _n: _stack((3, "merged"), (1, "open"), (5, "open")))
-    offered: dict = {}
-
-    def pick(heading, prs):
-        offered["heading"], offered["numbers"] = heading, [pr.number for pr in prs]
-        return 5
-
-    monkeypatch.setattr(pr_flow, "pick_pr_interactive", pick)
-    assert pr_flow._resolve_stack_layer("o/r", 9) == (None, 5)
-    assert offered == {"heading": "Open PRs of stack #9 in o/r, bottom to top", "numbers": [1, 5]}
-
-
-def test_declining_the_stack_picker_says_how_to_name_a_pr(monkeypatch, capsys) -> None:
-    monkeypatch.setattr(pr_flow, "fetch_stack", lambda _repo, _n: _stack((1, "open"), (5, "open")))
-    monkeypatch.setattr(pr_flow, "pick_pr_interactive", lambda _heading, _prs: None)
-    assert pr_flow._resolve_stack_layer("o/r", 9) == (1, None)
-    assert "stack #9's PR numbers" in capsys.readouterr().err
-
-
 def test_a_stack_lookup_failure_is_an_error(monkeypatch, no_picker) -> None:
     def fail(repo, n):
         raise gh.GhError("HTTP 401")
 
     monkeypatch.setattr(pr_flow, "fetch_stack", fail)
     assert pr_flow._resolve_stack_layer("o/r", 9) == (2, None)
+
+
+# --- serving a stacked PR ------------------------------------------------------
+
+
+def _stacked_run(tmp_path: pathlib.Path) -> paths.RunDir:
+    run_dir = paths.RunDir(tmp_path / "o-r-pr5-aaaaaaaa").create()
+    meta = {
+        "number": 5,
+        "url": "https://github.com/o/r/pull/5",
+        "headRefOid": "a" * 40,
+        "stack": {"number": 9, "position": 2, "layers": []},
+    }
+    run_dir.meta.write_text(json.dumps(meta), encoding="utf-8")
+    return run_dir
+
+
+@pytest.mark.parametrize("opened_on_running", [False, True])
+def test_a_stacked_pr_is_served_on_its_stacks_server(tmp_path, monkeypatch, capsys, opened_on_running) -> None:
+    run_dir = _stacked_run(tmp_path)
+    cfg = ReviewConfig(runs_root=tmp_path, augment=False, open_browser=True)
+    opts = pr_flow.PrFlowOptions(repo="o/r", number=5, runs_root=tmp_path, config_for=lambda _rd: cfg)
+    asked: dict = {}
+
+    def ensure(rd, number, record, argv, *, program):
+        asked.update(run_dir=rd, number=number, record=record, argv=argv)
+        return servers.LayerServed(url="http://127.0.0.1:1/pr/5", opened_on_running=opened_on_running)
+
+    opened: list[str] = []
+    monkeypatch.setattr(servers, "ensure_stack_layer", ensure)
+    monkeypatch.setattr(pr_flow.webbrowser, "open", opened.append)
+    assert pr_flow._serve_layer(run_dir, 5, opts, cfg, argv=["pr", "o/r", "5"], foreground=False) == 0
+    assert asked["record"] == tmp_path / "stacks" / "o-r-stack9.server.json"
+    assert asked["argv"][-2:] == [servers.SERVE_RUN_FLAG, run_dir.slug]
+    assert capsys.readouterr().out == f"viewer: http://127.0.0.1:1/pr/5\nrun_id: {run_dir.slug}\n"
+    # A server started for the layer opens its own tab; for a layer a
+    # running server was asked to open, the command opens it.
+    assert opened == (["http://127.0.0.1:1/pr/5"] if opened_on_running else [])
+
+
+def test_a_stacked_run_serves_its_stack(tmp_path, monkeypatch) -> None:
+    run_dir = _stacked_run(tmp_path)
+    served: list = []
+    monkeypatch.setattr(pr_flow.stack_server, "serve_stack", lambda rd, _cf, *, argv: served.append((rd, argv)) or 0)
+    assert pr_flow.serve_pr_run(run_dir, lambda _rd: ReviewConfig(augment=False), argv=()) == 0
+    assert served == [(run_dir, ())]

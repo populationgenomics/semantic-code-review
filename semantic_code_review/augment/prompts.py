@@ -690,6 +690,8 @@ STACK_GUIDANCE = (
     "paragraphs. Name the end state first, then the route the layers take to it. Do not "
     "list the layers; the layer entries do that.\n"
     "- `layers`: one entry per layer, in stack order, each naming its layer by `number`.\n"
+    "  - `summary`: one line, under 90 characters, saying what the layer does — read in a "
+    "layer picker beside the PR title, so it must add to the title rather than restate it.\n"
     "  - `contribution`: one to three sentences on what this layer adds or changes, "
     "concretely — the modules, types or commands it introduces, not 'improves X'.\n"
     "  - `builds_on`: numbers of earlier (lower) layers whose work this one directly "

@@ -450,16 +450,16 @@ def test_an_open_viewer_is_not_idle(server) -> None:
     """A registered SSE subscriber holds the server open indefinitely;
     the countdown only starts once the last one goes away."""
     q: queue.Queue = queue.Queue()
-    with server.ctx.state_lock:
-        server.ctx.subscribers.append(q)
+    with server.ctx.mounts[""].channel.state_lock:
+        server.ctx.mounts[""].channel.subscribers.append(q)
 
     t, result = _spawn_waiter(server, timeout=0.2, idle_poll=0.02)
     t.join(timeout=1.0)
     assert t.is_alive()
     assert result["done"] is None
 
-    with server.ctx.state_lock:
-        server.ctx.subscribers.remove(q)
+    with server.ctx.mounts[""].channel.state_lock:
+        server.ctx.mounts[""].channel.subscribers.remove(q)
     t.join(timeout=2.0)
     assert result["done"] is False
 
@@ -504,8 +504,8 @@ def test_wait_hands_a_sent_batch_over_and_flips_listening(server, run_dir: paths
     assert entry["state"] == "new" and entry["excerpt"] == "  1 | one\n> 2 | two\n  3 | three"
     stored = json.loads(run_dir.comments.read_text(encoding="utf-8"))["comments"]
     assert stored[0]["delivery"] == "delivered"
-    with server.ctx.state_lock:
-        frames = [(ev.event_type, ev.payload) for ev in server.ctx.buffer]
+    with server.ctx.mounts[""].channel.state_lock:
+        frames = [(ev.event_type, ev.payload) for ev in server.ctx.mounts[""].channel.buffer]
     assert [p["listening"] for t, p in frames if t == "listening"] == [True, False]
     assert [p["id"] for t, p in frames if t == "comment" and p["delivery"] == "delivered"] == ["c1"]
 
@@ -554,8 +554,8 @@ def test_health_is_the_record_plus_what_the_server_is_doing(server, run_dir: pat
 
 def test_health_counts_tabs_and_listeners(server) -> None:
     q: queue.Queue = queue.Queue()
-    with server.ctx.state_lock:
-        server.ctx.subscribers.append(q)
+    with server.ctx.mounts[""].channel.state_lock:
+        server.ctx.mounts[""].channel.subscribers.append(q)
     poller = threading.Thread(target=lambda: _request(server.url() + "/wait?timeout=1"), daemon=True)
     poller.start()
     for _ in range(100):
@@ -566,8 +566,8 @@ def test_health_counts_tabs_and_listeners(server) -> None:
     _, body = _request(server.url() + "/health")
 
     assert body["viewers"] == 1 and body["listening"] is True
-    with server.ctx.state_lock:
-        server.ctx.subscribers.remove(q)
+    with server.ctx.mounts[""].channel.state_lock:
+        server.ctx.mounts[""].channel.subscribers.remove(q)
     poller.join(timeout=5.0)
 
 
@@ -634,8 +634,8 @@ def test_events_stream_delivers_published_payload(server) -> None:
     # we publish. Without this, `subscribers` may still be empty when
     # publish() snapshots the list.
     for _ in range(50):
-        with server.ctx.state_lock:
-            if server.ctx.subscribers:
+        with server.ctx.mounts[""].channel.state_lock:
+            if server.ctx.mounts[""].channel.subscribers:
                 break
         time.sleep(0.01)
     else:

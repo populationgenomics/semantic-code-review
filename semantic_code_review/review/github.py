@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from typing import Any, TextIO
 
 from .. import git_ops
-from ..fetch import github_stack
 
 log = logging.getLogger(__name__)
 
@@ -44,18 +43,6 @@ class OpenPR:
     base_ref: str
     updated_at: str
     url: str
-
-    @classmethod
-    def from_stack_layer(cls, layer: github_stack.StackLayer) -> OpenPR:
-        return cls(
-            number=layer.number,
-            title=layer.title,
-            author=layer.author,
-            head_ref=layer.head_ref,
-            base_ref=layer.base_ref,
-            updated_at="",
-            url=layer.url,
-        )
 
     def picker_line(self) -> str:
         """Two-line entry the picker prints for this PR."""
