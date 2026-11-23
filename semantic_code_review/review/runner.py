@@ -47,6 +47,7 @@ from .session import (
     FoldSummaryCallable,
     ServerTasks,
 )
+from .stack import StackService
 
 log = logging.getLogger(__name__)
 
@@ -191,21 +192,10 @@ def detach_server(run_dir: paths.RunDir, cfg: ReviewConfig, *, argv: Sequence[st
     Returns the process exit code: 0 once the server is reachable, 2 when
     the child exits before writing `server.json` (its log is printed).
     """
-    existing = servers.clear_for(run_dir, this=identity.this_build(), program=program, err=sys.stderr)
-    if existing is not None:
-        sys.stderr.write(f"{program}: a server already holds this run at {existing.url}\n")
-        sys.stderr.flush()
-        _print_run_id(run_dir, existing.url)
-        return 0
-
-    child = servers.spawn(run_dir, serve_argv(argv, cfg, run_dir), cwd=os.getcwd())
-    info = servers.await_server_info(run_dir, child)
-    if info is None:
-        sys.stderr.write(f"{program}: the review server did not start; its log is {run_dir.server_log}:\n")
-        sys.stderr.write(_tail(run_dir.server_log))
-        sys.stderr.flush()
+    url = servers.ensure_server(run_dir, serve_argv(argv, cfg, run_dir), program=program)
+    if url is None:
         return 2
-    _print_run_id(run_dir, info.url)
+    _print_run_id(run_dir, url)
     return 0
 
 
@@ -219,7 +209,13 @@ def serve_argv(argv: Sequence[str], cfg: ReviewConfig, run_dir: paths.RunDir) ->
 
 
 def serve_foreground(
-    run_dir: paths.RunDir, cfg: ReviewConfig, *, argv: Sequence[str], program: str, github: ReviewSink | None = None
+    run_dir: paths.RunDir,
+    cfg: ReviewConfig,
+    *,
+    argv: Sequence[str],
+    program: str,
+    github: ReviewSink | None = None,
+    stack_for: Callable[[Sequence[str]], StackService | None] | None = None,
 ) -> int:
     """`--foreground`: serve a materialised run in this process until the
     session ends — the idle clock, `POST /exit`, SIGTERM or Ctrl-C — and
@@ -236,7 +232,12 @@ def serve_foreground(
     record_argv = serve_argv([a for a in argv if a != FOREGROUND_FLAG], cfg, run_dir)
     try:
         return serve_run(
-            run_dir, cfg, argv=record_argv, github=github, on_ready=lambda url: _print_run_id(run_dir, url)
+            run_dir,
+            cfg,
+            argv=record_argv,
+            github=github,
+            on_ready=lambda url: _print_run_id(run_dir, url),
+            stack_for=stack_for,
         )
     except KeyboardInterrupt:
         sys.stderr.write(f"{program}: interrupted; the server has stopped\n")
@@ -251,6 +252,7 @@ def serve_run(
     argv: Sequence[str],
     github: ReviewSink | None = None,
     on_ready: Callable[[str], None] | None = None,
+    stack_for: Callable[[Sequence[str]], StackService | None] | None = None,
 ) -> int:
     """Serve an already-materialised run until the tab has been gone for
     the idle period. What `--serve-run` runs as the detached server, and
@@ -263,7 +265,9 @@ def serve_run(
     `argv` is what `server.json` records for `scr runs restart`: the
     detached server's own arguments (`sys.argv[1:]`). `on_ready` runs
     with the URL once the server is reachable; the detached server has
-    none — nothing it prints is for the caller's process.
+    none — nothing it prints is for the caller's process. `stack_for`
+    builds the run's stack routes (ADR 0010) from that `argv`, which is
+    what a sibling layer's server is started from.
     """
     if not run_dir.meta.exists():
         sys.stderr.write(f"scr: {run_dir.path} is not a run directory\n")
@@ -284,6 +288,7 @@ def serve_run(
         argv=argv,
         github=github,
         on_ready=on_ready,
+        stack=None if stack_for is None else stack_for(argv),
     )
     return 0
 
@@ -299,13 +304,6 @@ def _print_run_id(run_dir: paths.RunDir, url: str) -> None:
     sys.stdout.write(f"viewer: {url}\n")
     sys.stdout.write(f"run_id: {run_dir.slug}\n")
     sys.stdout.flush()
-
-
-def _tail(path: Path, lines: int = 20) -> str:
-    try:
-        return "".join(path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)[-lines:])
-    except OSError:
-        return ""
 
 
 @dataclass
@@ -343,6 +341,7 @@ def serve_review(
     argv: Sequence[str],
     github: ReviewSink | None = None,
     on_ready: Callable[[str], None] | None = None,
+    stack: StackService | None = None,
 ) -> ServeResult:
     """Render the viewer for a populated run dir, host the back-channel
     server, block until the session ends, and return the comments left.
@@ -390,6 +389,7 @@ def serve_review(
         # decide whether to mount the overview-mode button on its first
         # /data.json, well before augmentation has finished.
         explainer=tasks.explainer is not None,
+        stack=stack,
     )
     if github is not None:
         srv.session.resume_pending_review()

@@ -7,7 +7,7 @@ import asyncio
 import pytest
 from pydantic_ai.models.test import TestModel
 
-from semantic_code_review.augment import stack_doc
+from semantic_code_review.augment import stack_doc, stack_doc_schema
 from semantic_code_review.augment.agents import Client
 from semantic_code_review.augment.prompts import STACK_GUIDANCE
 from semantic_code_review.fetch import github_stack
@@ -62,7 +62,7 @@ def test_a_long_description_is_truncated(stack, sources) -> None:
     assert "x" * 4001 not in prompt
 
 
-def _submission(**overrides) -> stack_doc.StackSubmission:
+def _submission(**overrides) -> stack_doc_schema.StackSubmission:
     base = {
         "arc": "builds a judge",
         "layers": [
@@ -73,7 +73,7 @@ def _submission(**overrides) -> stack_doc.StackSubmission:
         "revisions": [{"path": "a.py", "relation": "replaces", "note": "n"}],
     }
     base.update(overrides)
-    return stack_doc.StackSubmission.model_validate(base)
+    return stack_doc_schema.StackSubmission.model_validate(base)
 
 
 def test_build_document_keeps_stack_order_and_labels_computed_revisions(stack, sources) -> None:
@@ -105,15 +105,15 @@ def test_build_document_drops_and_lists_what_addresses_nothing(stack, sources) -
 
 
 def test_the_document_round_trips_and_a_torn_file_is_loud(tmp_path, stack, sources) -> None:
-    path = stack_doc.document_path(tmp_path, "o/r", 9)
+    path = stack_doc_schema.document_path(tmp_path, "o/r", 9)
     assert path == tmp_path / "stacks" / "o-r-stack9.json"
-    assert stack_doc.load_document(path) is None
+    assert stack_doc_schema.load_document(path) is None
     doc = stack_doc.build_document(_submission(), stack=stack, multi={})
-    stack_doc.save_document(path, doc)
-    assert stack_doc.load_document(path) == doc
+    stack_doc_schema.save_document(path, doc)
+    assert stack_doc_schema.load_document(path) == doc
     path.write_text("{", encoding="utf-8")
-    with pytest.raises(stack_doc.StackDocumentCorrupt):
-        stack_doc.load_document(path)
+    with pytest.raises(stack_doc_schema.StackDocumentCorrupt):
+        stack_doc_schema.load_document(path)
 
 
 @pytest.mark.parametrize("subprocess_backend", [False, True])

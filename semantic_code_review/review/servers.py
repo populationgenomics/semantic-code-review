@@ -291,6 +291,52 @@ def restart_argv(run_dir: paths.RunDir, info: stream.ServerInfo) -> tuple[list[s
     return argv, info.cwd
 
 
+def ensure_server(run_dir: paths.RunDir, child_argv: Sequence[str], *, program: str) -> str | None:
+    """The URL of a server for `run_dir` of this build: a live one reused,
+    else one spawned detached from `child_argv` (`--serve-run` form) and
+    awaited. None when the child exits before it is reachable; its log
+    tail is on stderr.
+    """
+    existing = clear_for(run_dir, this=identity.this_build(), program=program, err=sys.stderr)
+    if existing is not None:
+        sys.stderr.write(f"{program}: a server already holds this run at {existing.url}\n")
+        sys.stderr.flush()
+        return existing.url
+    child = spawn(run_dir, child_argv, cwd=os.getcwd())
+    info = await_server_info(run_dir, child)
+    if info is None:
+        sys.stderr.write(f"{program}: the review server did not start; its log is {run_dir.server_log}:\n")
+        sys.stderr.write(_tail(run_dir.server_log))
+        sys.stderr.flush()
+        return None
+    return info.url
+
+
+def _tail(path: pathlib.Path, lines: int = 20) -> str:
+    try:
+        return "".join(path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)[-lines:])
+    except OSError:
+        return ""
+
+
+def argv_serving(argv: Sequence[str], slug: str) -> list[str]:
+    """A server's `argv` (`--serve-run` form) retargeted at the run `slug`
+    under the same runs root, every other option kept. How a layer's
+    server starts a sibling layer's (ADR 0010). The positional PR number
+    is left as it was: a `--serve-run` server reads its PR off the run's
+    `meta.json`, not its arguments.
+
+    Raises:
+        ValueError: `argv` has no `--serve-run`.
+    """
+    out = list(argv)
+    at = [i for i, arg in enumerate(out) if arg == SERVE_RUN_FLAG and i + 1 < len(out)]
+    if not at:
+        raise ValueError(f"not a {SERVE_RUN_FLAG} argv: {' '.join(out)}")
+    out[at[-1] + 1] = slug
+    return out
+
+
 def _option_value(argv: Sequence[str], flag: str) -> str | None:
     """The value after the last `flag` in `argv` (`--flag value` form)."""
     value = None
@@ -317,9 +363,11 @@ __all__ = [
     "CannotRestart",
     "Probe",
     "Recorded",
+    "argv_serving",
     "await_server_info",
     "clear_for",
     "describe_build",
+    "ensure_server",
     "pid_alive",
     "probe",
     "probe_health",

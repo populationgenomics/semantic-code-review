@@ -44,6 +44,7 @@ from .comments import CommentStore
 from .pending_review import ReviewSink
 from .prefs import PrefsStore
 from .session import Counterpart, ReviewSession, ServerTasks
+from .stack import StackService
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +59,8 @@ _CLOSE = object()
 #: match because the section id is in the path — it is passed straight
 #: to the session, which 404s on anything the document does not know.
 _EXPLAINER_SECTION_PREFIX = "/explainer/section/"
+#: `POST /stack/open/<pr>` — open a sibling layer's review (ADR 0010).
+_STACK_OPEN_PREFIX = "/stack/open/"
 
 #: `GET /wait` without a `timeout`: the same 540 s `scr review --wait`
 #: defaults to, under the Bash tool's 600 s cap. The cap bounds a client
@@ -262,6 +265,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/explainer":
             self._dispatch(self.ctx.session.get_explainer)
+            return
+        if path == "/stack":
+            self._dispatch(self.ctx.session.stack_read)
             return
         if path == "/prefs":
             self._dispatch(self.ctx.prefs.read)
@@ -468,6 +474,13 @@ class _Handler(BaseHTTPRequestHandler):
                     ok=202,
                 )
             return
+        if path == "/stack":
+            self._dispatch(self.ctx.session.stack_generate)
+            return
+        if path.startswith(_STACK_OPEN_PREFIX):
+            raw_pr = path[len(_STACK_OPEN_PREFIX) :]
+            self._dispatch(lambda: self.ctx.session.stack_open(raw_pr))
+            return
         if path == "/explainer/skeleton":
             self._dispatch(self.ctx.session.explainer_skeleton)
             return
@@ -602,6 +615,7 @@ class ReviewServer:
         port: int = 0,
         debug: bool = False,
         explainer: bool = False,
+        stack: StackService | None = None,
         prefs_path: Path | None = None,
     ) -> None:
         """`argv` is what `scr runs restart` re-executes (after the program
@@ -627,6 +641,7 @@ class ReviewServer:
             github=github,
             debug=debug,
             explainer_enabled=explainer,
+            stack=stack,
         )
         self.ctx = ServerContext(
             session=self.session,

@@ -25,11 +25,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from .. import paths
-from ..fetch import GhFetchError, materialize_github_pr_run, preflight_gh
+from ..augment import stack_doc_schema
+from ..augment.prompts import PROMPT_VERSION
+from ..cache.store import CacheStore
+from ..fetch import GhFetchError, github_stack, materialize_github_pr_run, preflight_gh
 from ..fetch.github_stack import fetch_stack
 from . import pending_review, runner
 from .config import ReviewConfig
 from .github import GhError, OpenPR, list_review_requested_prs, pick_pr_interactive
+from .stack import StackGenerator, StackService
 
 
 @dataclass(frozen=True)
@@ -95,7 +99,12 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
     cfg = opts.config_for(run_dir)
     if foreground:
         return runner.serve_foreground(
-            run_dir, cfg, argv=argv, program="scr pr", github=pending_review.for_run(run_dir)
+            run_dir,
+            cfg,
+            argv=argv,
+            program="scr pr",
+            github=pending_review.for_run(run_dir),
+            stack_for=_stack_for(run_dir, cfg),
         )
     return runner.detach_server(run_dir, cfg, argv=argv, program="scr pr")
 
@@ -114,7 +123,39 @@ def serve_pr_run(run_dir: paths.RunDir, cfg: ReviewConfig, *, argv: Sequence[str
     except ValueError as e:
         _err(f"scr pr: {e}")
         return 2
-    return runner.serve_run(run_dir, cfg, argv=argv, github=sink)
+    return runner.serve_run(run_dir, cfg, argv=argv, github=sink, stack_for=_stack_for(run_dir, cfg))
+
+
+def _stack_for(run_dir: paths.RunDir, cfg: ReviewConfig) -> Callable[[Sequence[str]], StackService | None]:
+    """The stack routes for a PR run, built from the serving argv: None
+    when the PR is in no stack, and no generator without an LLM backend.
+    """
+    generate = _stack_generator(run_dir, cfg) if cfg.augment else None
+    return lambda serving_argv: StackService.for_run(run_dir, argv=serving_argv, generate=generate)
+
+
+def _stack_generator(run_dir: paths.RunDir, cfg: ReviewConfig) -> StackGenerator:
+    client = cfg.client
+    if client is None:
+        raise ValueError("an augmenting review has no LLM backend")
+    cache = None if cfg.no_cache else CacheStore(root=cfg.cache_dir, prompt_version=PROMPT_VERSION)
+
+    async def generate(
+        stack: github_stack.PrStack, sources: Sequence[github_stack.LayerSource]
+    ) -> stack_doc_schema.StackDocument:
+        # Lazy: keeps pydantic-ai off the `--no-augment` path.
+        from ..augment import stack_doc as pass_
+
+        return await pass_.generate_stack_document(
+            client,
+            stack=stack,
+            sources=sources,
+            model=cfg.model,
+            cache=cache,
+            trace_path=run_dir.trace / "stack-document.json",
+        )
+
+    return generate
 
 
 def _resolve_pr_number(repo: str) -> tuple[int | None, int | None]:

@@ -600,7 +600,8 @@ expanded into row objects) which the sidecar leaves implicit; (2)
 it carries transient runtime flags (e.g. `pending` while the
 augment pass is still streaming) that have no place on the
 persisted sidecar. `ReviewSession.data_json` adds the session's own
-fields at read time — `debug`, `explainer`, and `run_id`, the
+fields at read time — `debug`, `explainer`, `stack` (whether the run
+has stack routes), and `run_id`, the
 [[run-directory]]'s name that keys the tab's view state
 ([[viewer-preference]]) — so the pending and augmented payloads carry
 the same ones.
@@ -945,6 +946,24 @@ Filtering is hunk-granular, not symbol-precise: a pill resolves to the
 with no unchanged gap between them — share that hunk id, so focusing
 either surfaces both. Sub-hunk narrowing would key on [[annotation-span]] ranges
 (which carry line coordinates) but isn't done today.
+
+**Stack document**
+The account of a whole GitHub stack — Arc, Layers (contribution,
+builds-on, review weight), Revisions (files more than one layer
+touches) — read from any layer run of the stack (ADR 0010). One pass
+(`augment/stack_doc.py`) over every layer's title, description,
+diffstat and hunk headers, with the multi-layer file list computed and
+seeded; no layer augmentation and no tools, since the document exists to
+say which layers to spend those on. Stored once per stack at
+`<runs-root>/stacks/<owner>-<repo>-stack<n>.json`
+(`stack_doc_schema.document_path`), beside the layer runs that share it;
+it records each layer's `(number, head_sha, state)` and reads as stale
+when the stack no longer matches. A PR run whose `meta.json` carries
+`stack` gets a `StackService` (`review/stack.py`) behind `GET /stack`,
+`POST /stack` (generate; press-triggered, one at a time) and
+`POST /stack/open/<pr>`, which materialises a sibling layer and starts
+its server from this server's argv retargeted at the sibling's run
+(`servers.argv_serving`), or reuses a live one.
 
 **Change explainer**
 The generated document *about* a change, as opposed to the per-hunk
