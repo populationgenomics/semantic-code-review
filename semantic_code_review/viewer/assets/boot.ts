@@ -21,6 +21,7 @@ import { Render } from "./render";
 import { SendBar } from "./send_bar";
 import { Sidebar } from "./sidebar";
 import { Sse } from "./sse";
+import { Stack } from "./stack";
 import { ViewState } from "./view_state";
 
 // Keep an unused import to ensure annotations.ts's window-attach side
@@ -113,6 +114,9 @@ async function boot(): Promise<void> {
     // after the first paint would show the diff and then take it away.
     await Explainer.load();
   }
+  // A stack layer's guide to its stack (ADR 0010); it renders in overview
+  // mode, which loads it on first paint.
+  if (DATA.stack) Stack.init(SESSION_ENDPOINT, DATA, () => Render.render());
   Render.init(DATA);       // wires hash + keyboard + initial paint
   Progress.init(DATA);
   installPrHeader(DATA);
@@ -246,6 +250,8 @@ function installSessionEvents(): void {
     foldSummary: (payload) => applyFoldSummary(payload),
     // Another tab pressed the button; adopt what it paid for.
     explainer: (payload) => Explainer.onEvent(payload),
+    // A stack guide generated from this or any other layer's tab.
+    stack: (payload) => Stack.onEvent(payload),
     // Console stream (Slice 2): the worker fans deltas/tool-activity
     // out here; Console filters by its own console_id and ignores the
     // rest. The single EventSource is shared with the augment events.

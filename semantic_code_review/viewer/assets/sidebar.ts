@@ -305,6 +305,9 @@ interface SectionTree {
    *  ("writing…"), or null when its own state is the whole answer. The
    *  explainer owns the vocabulary; this module places it. */
   statusOf: (id: string) => string | null;
+  /** An entry above the document's sections — the stack guide (ADR
+   *  0010), which is not an explainer section. Null for none. */
+  lead: { label: string; onPick: () => void } | null;
 }
 
 let _sectionTree: SectionTree | null = null;
@@ -316,11 +319,28 @@ function setSectionTree(tree: SectionTree | null): void {
 }
 
 function _renderSectionTree(sidebar: HTMLElement, tree: SectionTree): void {
-  if (tree.sections.length === 0) {
+  if (tree.sections.length === 0 && tree.lead === null) {
     sidebar.classList.add("empty");
     return;
   }
   sidebar.classList.remove("empty");
+  if (tree.lead !== null) {
+    const lead = tree.lead;
+    const group = _el("div", "group-axis");
+    group.dataset.axis = "stack";
+    const head = _el("div", "group-axis-header");
+    head.appendChild(_el("h3", null, "Stack"));
+    group.appendChild(head);
+    const btn = _el("button", "group-btn");
+    btn.dataset.axis = "stack";
+    btn.appendChild(_el("span", "group-btn-label", lead.label));
+    btn.addEventListener("click", () => lead.onPick());
+    const node = _el("div", "group-tree-node");
+    node.appendChild(btn);
+    group.appendChild(node);
+    sidebar.appendChild(group);
+  }
+  if (tree.sections.length === 0) return;
   const section = _el("div", "group-axis");
   section.dataset.axis = "explainer";
   const header = _el("div", "group-axis-header");

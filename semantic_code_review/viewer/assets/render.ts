@@ -34,6 +34,7 @@ import { Prefs } from "./prefs";
 import { Progress } from "./progress";
 import { Rendered, type PaneState } from "./rendered";
 import { Sidebar } from "./sidebar";
+import { Stack } from "./stack";
 import { blockDiff, matchRanges, wrapRanges, type CharRange } from "./text_highlight";
 import { ViewState, type Ledger, type RegionRef } from "./view_state";
 
@@ -392,12 +393,20 @@ function _setGlobalFold(fold: FoldMode): void {
  *  `_state.fold` and `_state.overrides` are not touched, so leaving the
  *  mode restores the reviewer's zoom and their hand-set folds exactly. */
 function _renderOverviewMode(app: HTMLElement): void {
-  ExplainerPanel.mount(app, Explainer.renderPane(), _PANEL_HOST);
+  const pane = Explainer.renderPane();
+  // A stack layer's guide to the whole stack leads the document (ADR
+  // 0010). Loading it asks GitHub, so it waits for the mode's first paint.
+  if (Stack.active()) {
+    if (Stack.needsLoad()) void Stack.load();
+    pane.prepend(Stack.renderSection());
+  }
+  ExplainerPanel.mount(app, pane, _PANEL_HOST);
   Sidebar.setSectionTree({
     sections: Explainer.sections(),
     activeId: Explainer.activeSectionId(),
     onPick: (id) => Explainer.setActiveSection(id),
     statusOf: (id) => Explainer.sectionStatus(id),
+    lead: Stack.active() ? { label: Stack.label(), onPick: () => Stack.reveal() } : null,
   });
   Sidebar.render();
   _syncHash();

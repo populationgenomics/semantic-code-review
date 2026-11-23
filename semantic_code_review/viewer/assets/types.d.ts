@@ -41,6 +41,9 @@ interface ViewerData {
    *  off; the overview-mode button is then not mounted at all. Rides
    *  /data.json because the button is decided before augment finishes. */
   explainer?: boolean;
+  /** Whether this PR is a layer of a GitHub stack with stack routes
+   *  (ADR 0010); overview mode then shows the stack guide. */
+  stack?: boolean;
   /** Who the review's comments are for (ADR 0009). `claude` in review
    *  mode: the listening indicator is mounted beside Send all. `github`
    *  in PR mode: Submit is, and a Send goes into the pending review. */
@@ -451,6 +454,50 @@ interface ExplainerDocument {
 }
 
 interface SseExplainerEvent extends ExplainerDocument {}
+
+// --- Stack document (ADR 0010) ---------------------------------------------
+
+type StackWeight = "core" | "supporting" | "mechanical";
+
+interface StackDocumentLayer {
+  number: number;
+  title: string;
+  state: string;
+  /** Null for a layer the model gave no entry. */
+  contribution: string | null;
+  builds_on: number[];
+  weight: StackWeight | null;
+  weight_reason: string | null;
+}
+
+interface StackDocumentRevision {
+  path: string;
+  /** Computed: the layers whose diffs touch the path, bottom to top. */
+  layers: number[];
+  relation: "extends" | "replaces" | null;
+  note: string | null;
+}
+
+interface StackDocument {
+  stack_number: number;
+  arc: string;
+  layers: StackDocumentLayer[];
+  revisions: StackDocumentRevision[];
+  /** What the model named that addresses nothing in the stack. */
+  dropped: string[];
+}
+
+/** `GET /stack`, `POST /stack`, and the `stack` SSE frame. */
+interface StackPayload {
+  number: number;
+  /** The stack as GitHub reports it now, bottom to top. */
+  layers: { number: number; title: string; state: string; url: string }[];
+  document: StackDocument | null;
+  /** The document was written over a different set of layers or heads. */
+  stale: boolean;
+  /** False without an LLM backend (`--no-augment`). */
+  can_generate: boolean;
+}
 
 // --- Console stream events --------------------------------------------------
 // Emitted by the background console worker (Slice 2). Every frame is

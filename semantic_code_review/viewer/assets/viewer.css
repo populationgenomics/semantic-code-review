@@ -2349,3 +2349,49 @@ span.explainer-ref:hover { text-decoration: none; }
 .hunk.ungrouped {
   border-left-width: var(--bar-w) !important;
 }
+
+/* Stack guide (ADR 0010): the stack a PR is a layer of, above the
+   explainer's document. Weight and state are words with a glyph, never
+   colour alone. */
+.stack-guide { padding-bottom: 28px; border-bottom: 1px solid var(--border); }
+.stack-layers { list-style: none; padding: 0; margin: 16px 0 24px; counter-reset: stack-layer; }
+.stack-layer { counter-increment: stack-layer; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.stack-layer-head {
+  font-family: var(--ui); font-size: 14px;
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px;
+}
+.stack-layer-head::before {
+  content: counter(stack-layer) ".";
+  color: var(--fg-dim); min-width: 2.2ch; text-align: right;
+}
+.stack-layer-current { background: var(--box); margin-inline: -12px; padding-inline: 12px; border-radius: 6px; }
+.stack-layer-open {
+  background: transparent; border: none; padding: 0; cursor: pointer;
+  font-family: var(--mono); font-size: 13px; color: var(--accent);
+}
+.stack-layer-open:hover { text-decoration: underline; }
+.stack-layer-number { font-family: var(--mono); font-size: 13px; }
+.stack-layer-title { font-weight: 600; }
+.stack-layer-here, .stack-layer-state, .stack-weight {
+  font-size: 12px; color: var(--fg-muted);
+  border: 1px solid var(--border); border-radius: 10px; padding: 0 8px;
+}
+.stack-layer-body { margin: 6px 0 0 calc(2.2ch + 10px); font-size: 15px; }
+.stack-layer-body p { margin: 0; }
+.stack-builds-on {
+  margin: 4px 0 0 calc(2.2ch + 10px);
+  font-family: var(--ui); font-size: 13px; color: var(--fg-muted);
+}
+.stack-stale { color: var(--warn); }
+.stack-revision-list { list-style: none; padding: 0; margin: 12px 0 0; }
+.stack-revision { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.stack-revision .stack-layer-head::before { content: none; }
+.stack-revision .stack-layer-body { margin-left: 0; }
+.stack-revision-path { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+.stack-relation {
+  font-size: 12px; color: var(--fg-muted);
+  border: 1px solid var(--border); border-radius: 10px; padding: 0 8px;
+}
+.stack-revision-layers {
+  margin: 4px 0 0; font-family: var(--mono); font-size: 12px; color: var(--fg-muted);
+}
