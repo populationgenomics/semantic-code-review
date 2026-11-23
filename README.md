@@ -225,7 +225,10 @@ The three commands you'll actually use:
   PR. Omit the number to pick from the open PRs requesting your
   review. A [stack](https://gh.io/stacks) number picks from the
   stack's open PRs, bottom to top; each is reviewed as its own run,
-  diffed against its parent layer. Returns at once with the viewer's URL and the run id, like
+  diffed against its parent layer. A layer's overview mode leads with
+  a guide to the whole stack — what it builds, each layer's
+  contribution and review weight, files later layers rewrite — generated
+  on request, shared by every layer, and linking to each layer's review. Returns at once with the viewer's URL and the run id, like
   `scr review`; the server keeps running until the tab has been closed
   for the idle period. Needs the `gh` CLI on `PATH` and authenticated.
 
