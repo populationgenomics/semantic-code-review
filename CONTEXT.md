@@ -44,7 +44,10 @@ overridable with `--runs-root`. Contents:
   (`--serve-run` form), which `scr runs restart` re-executes. Present
   only while it runs (`serve_review` writes it once bound and removes
   it on exit); `GET /health` answers the same plus `listening` and
-  `viewers`. How `scr review --wait` and `scr comment` reach the
+  `viewers`. On a stack's server (see **Stack document**) a mounted
+  layer's record has the layer's mount in `url` (`…/pr/<n>`), the stack
+  server's `pid`, and the server's argv retargeted at the layer's run;
+  `GET <url>/health` answers for that layer. How `scr review --wait` and `scr comment` reach the
   server, and what a second `scr review` or `scr pr` reads to decide
   whether to reuse it (`servers.clear_for`). `server.log` beside it is
   the detached server's stdio.
@@ -176,10 +179,12 @@ a [[batch]] is pending and hands the oldest over, marking it
 frame on each change, and holds the server's idle clock. The store owns
 the lifecycle transitions; the session decodes what arrived, calls one
 store method and fans the changed comments out (`comment`,
-`comment-deleted`). `review/server.py` is HTTP transport in front of it
-and holds no review state of its own: a route decodes the request, calls
-one session operation, and turns the result — or the failure — into a
-response. The server process keeps serving the build it started from,
+`comment-deleted`). `review/server.py` is HTTP transport in front of
+sessions and holds no review state of its own: a route decodes the
+request, calls one session operation, and turns the result — or the
+failure — into a response. Each session is mounted at a path prefix with
+its own SSE channel: a single-run server's at the root, a stack server's
+layers at `/pr/<n>` (ADR 0010). The server process keeps serving the build it started from,
 so it records that build in `server.json` and a later `scr review` /
 `scr pr` reuses it only when the build matches, stopping it otherwise
 (`review/servers.py`; `scr runs` manages the processes directly).
@@ -601,7 +606,7 @@ it carries transient runtime flags (e.g. `pending` while the
 augment pass is still streaming) that have no place on the
 persisted sidecar. `ReviewSession.data_json` adds the session's own
 fields at read time — `debug`, `explainer`, `stack` (whether the run
-has stack routes), and `run_id`, the
+is a layer on its stack's server), and `run_id`, the
 [[run-directory]]'s name that keys the tab's view state
 ([[viewer-preference]]) — so the pending and augmented payloads carry
 the same ones.
@@ -958,12 +963,22 @@ say which layers to spend those on. Stored once per stack at
 `<runs-root>/stacks/<owner>-<repo>-stack<n>.json`
 (`stack_doc_schema.document_path`), beside the layer runs that share it;
 it records each layer's `(number, head_sha, state)` and reads as stale
-when the stack no longer matches. A PR run whose `meta.json` carries
-`stack` gets a `StackService` (`review/stack.py`) behind `GET /stack`,
+when the stack no longer matches, and a `format`: a file of another
+format is not read. Each layer has a one-line `summary` for the layer
+picker.
+
+A stacked PR is served by its stack's server (`review/stack_server.py`):
+one process, a session per layer opened, mounted at `/pr/<n>`, each
+augmented on its own thread when opened. Its record is
+`<runs-root>/stacks/<owner>-<repo>-stack<n>.server.json`; `scr pr` on a
+layer reuses that server (`servers.ensure_stack_layer`: `POST
+/stack/open/<n>` to it) or starts one with the layer open. Its root
+serves `GET /stack` (the layers with each one's review status —
+`reviewed`, `processing`, `open`, `not-opened` — and the document),
 `POST /stack` (generate; press-triggered, one at a time) and
-`POST /stack/open/<pr>`, which materialises a sibling layer and starts
-its server from this server's argv retargeted at the sibling's run
-(`servers.argv_serving`), or reuses a live one.
+`POST /stack/open/<n>`, all through `StackService` (`review/stack.py`).
+Stack-wide SSE frames (`stack`, `stack-status`) go to every layer's
+channel unbuffered: they are snapshots a tab fetches fresh on load.
 
 **Change explainer**
 The generated document *about* a change, as opposed to the per-hunk
