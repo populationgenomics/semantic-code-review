@@ -2450,8 +2450,8 @@ span.explainer-ref:hover { text-decoration: none; }
 .stack-rail-chain { list-style: none; margin: 0; padding: 0; position: relative; }
 /* The string: one line through every bead's column. */
 .stack-rail-chain::before {
-  content: ""; position: absolute; top: 12px; bottom: 12px; left: 29.5px;
-  border-left: 1px solid var(--border);
+  content: ""; position: absolute; top: 12px; bottom: 12px; left: 29px;
+  border-left: 2px solid var(--fg-dim);
 }
 .stack-rail-pick {
   display: flex; align-items: center; gap: 8px; width: 100%;
