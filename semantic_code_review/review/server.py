@@ -9,7 +9,8 @@ mounts its one session at the root; a stack's server mounts each layer
 it has opened at ``/pr/<n>``. A request under a mount reaches that
 session with the prefix stripped, and each mount has its own SSE
 channel. The stack routes (``/stack``, ``/stack/open/<n>``) sit at the
-root, outside any mount.
+root, outside any mount, as does a stack server's own page: the stack
+page at ``/``, with an SSE channel of its own at ``/events``.
 
 Transport only: a route decodes the request, calls the session, and
 turns what comes back into a response. The session's refusals arrive as
@@ -197,8 +198,8 @@ class ServerContext:
     info: stream.ServerInfo | None = None
     last_activity: float = 0.0
     mounts: dict[str, Mount] = field(default_factory=dict)
-    #: Where a stack server's root sends a browser: the first layer opened.
-    landing: str | None = None
+    #: The stack page's SSE channel, on a stack's server; None elsewhere.
+    stack_channel: Channel | None = None
     mounts_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def mount_at(self, prefix: str) -> Mount | None:
@@ -209,15 +210,22 @@ class ServerContext:
         with self.mounts_lock:
             return list(self.mounts.values())
 
+    def channels(self) -> list[Channel]:
+        """Every SSE channel: each mount's, and the stack page's."""
+        out = [mount.channel for mount in self.all_mounts()]
+        if self.stack_channel is not None:
+            out.append(self.stack_channel)
+        return out
+
     def publish_all(self, event_type: str, payload: dict[str, Any]) -> None:
-        """Fan an event out live on every mount's channel, unbuffered.
+        """Fan an event out live on every channel, unbuffered.
 
         Server-wide events are snapshots of the stack, which a tab
         fetches fresh when it loads; replayed to a later tab, one would
         overwrite that fresher fetch.
         """
-        for mount in self.all_mounts():
-            mount.channel.publish(event_type, payload, buffer=False)
+        for channel in self.channels():
+            channel.publish(event_type, payload, buffer=False)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -295,32 +303,43 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _resolve(self, raw: str) -> str | None:
         """Find the mount `raw` addresses and return the path within it,
-        or answer (404, or a stack server's root redirect) and return None.
+        or answer 404 and return None.
         """
         m = _MOUNT_RE.match(raw)
         if m is not None:
             mount = self.ctx.mount_at(m.group(0))
             if mount is None:
-                self._json(404, {"error": f"#{m.group(1)} is not open on this server; open it from the layer picker"})
+                self._json(404, {"error": f"#{m.group(1)} is not open on this server; open it from the stack rail"})
                 return None
             self._mount = mount
             return raw[m.end() :] or "/"
         mount = self.ctx.mount_at("")
         if mount is None:
-            landing = self.ctx.landing
-            if landing is not None and raw in ("/", "/index.html"):
-                self._redirect(landing + "/")
-            else:
-                self._json(404, {"error": "not found"})
+            self._json(404, {"error": "not found"})
             return None
         self._mount = mount
         return raw
 
-    def _redirect(self, location: str) -> None:
-        self.send_response(302)
-        self.send_header("Location", location)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+    def _stack_root_get(self, raw: str) -> bool:
+        """Answer a stack server's own root routes — the stack page, its
+        SSE channel, and the reader's preferences — and say whether
+        `raw` was one.
+        """
+        channel = self.ctx.stack_channel
+        if channel is None:
+            return False
+        if raw in ("/", "/index.html"):
+            self._touch()
+            self._serve_page("stack.html", "")
+        elif raw == "/events":
+            self._touch()
+            self._stream_events(channel)
+        elif raw == "/prefs":
+            self._touch()
+            self._dispatch(self.ctx.prefs.read)
+        else:
+            return False
+        return True
 
     # --- routes ---------------------------------------------------------
 
@@ -339,6 +358,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._touch()
             self._dispatch(lambda: self._require_stack().read())
             return
+        if self._stack_root_get(raw):
+            return
         path = self._resolve(raw)
         if path is None:
             return
@@ -348,7 +369,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._touch()
         session = self._mount.session
         if path in ("/", "/index.html"):
-            self._serve_index(self._mount.prefix)
+            self._serve_page("index.html", self._mount.prefix)
             return
         if path == "/data.json":
             self._json(200, session.data_json())
@@ -366,7 +387,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._dispatch(self.ctx.prefs.read)
             return
         if path == "/events":
-            self._stream_events()
+            self._stream_events(self._mount.channel)
             return
         if path == "/wait":
             self._handle_wait()
@@ -405,18 +426,20 @@ class _Handler(BaseHTTPRequestHandler):
             "run_id": None,
             "mounts": [m.prefix for m in mounts],
             "listening": any(m.session.listening for m in mounts),
-            "viewers": sum(m.channel.viewers() for m in mounts),
+            "viewers": sum(channel.viewers() for channel in self.ctx.channels()),
         }
 
-    def _serve_index(self, prefix: str) -> None:
-        """The viewer page, its session endpoint set to the mount."""
+    def _serve_page(self, name: str, prefix: str) -> None:
+        """A page shell (`index.html` for a review, `stack.html` for the
+        stack page), its session endpoint set to `prefix`.
+        """
         try:
-            body = static.resolve_asset("index.html").read_text(encoding="utf-8")
+            body = static.resolve_asset(name).read_text(encoding="utf-8")
         except (FileNotFoundError, OSError) as e:
             self._json(500, {"error": str(e)})
             return
         if _ENDPOINT_META not in body:
-            raise RuntimeError("index.html has no scr-session-endpoint placeholder")
+            raise RuntimeError(f"{name} has no scr-session-endpoint placeholder")
         page = body.replace(_ENDPOINT_META, f'<meta name="scr-session-endpoint" content="{prefix}">')
         self._text(200, "text/html; charset=utf-8", page.encode("utf-8"))
 
@@ -487,8 +510,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._text(200, ctype, body)
 
-    def _stream_events(self) -> None:
-        """Serve the SSE channel until the client disconnects or the
+    def _stream_events(self, channel: Channel) -> None:
+        """Serve an SSE channel until the client disconnects or the
         server signals shutdown via the close sentinel.
 
         Honours the EventSource ``Last-Event-ID`` reconnect header so a
@@ -501,7 +524,6 @@ class _Handler(BaseHTTPRequestHandler):
         # Snapshot the replay slice and register the subscriber under a
         # single lock acquisition so a publish racing this connect can't
         # land an event that's neither in the replay nor in the queue.
-        channel = self._mount.channel
         with channel.state_lock:
             replay = [ev for ev in channel.buffer if ev.id is not None and ev.id > last_id]
             channel.subscribers.append(q)
@@ -630,7 +652,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:
         self._touch()
-        path = self._resolve(self.path.split("?", 1)[0])
+        raw = self.path.split("?", 1)[0]
+        # The stack page has no mount; the preferences are the reader's.
+        path = raw if raw == "/prefs" and self.ctx.stack_channel is not None else self._resolve(raw)
         if path is None:
             return
         if path == "/prefs":
@@ -785,6 +809,7 @@ class ReviewServer:
             prefs=PrefsStore(prefs_path if prefs_path is not None else paths.default_viewer_prefs_path()),
             stack=stack,
             last_activity=time.time(),
+            stack_channel=Channel() if stack is not None and run_dir is None else None,
         )
         self._root: ReviewSession | None = None
         if run_dir is not None and viewer_json is not None:
@@ -804,8 +829,7 @@ class ReviewServer:
         explainer: bool = False,
     ) -> ReviewSession:
         """Mount a session for `run_dir` at `prefix` (`""` or `/pr/<n>`)
-        and return it. The first mount on a stack's server is where its
-        root redirects.
+        and return it.
 
         Raises:
             ValueError: something is already mounted at `prefix`.
@@ -826,8 +850,6 @@ class ReviewServer:
             if prefix in self.ctx.mounts:
                 raise ValueError(f"a session is already mounted at {prefix!r}")
             self.ctx.mounts[prefix] = Mount(prefix=prefix, session=session, channel=channel)
-            if self.ctx.landing is None and prefix:
-                self.ctx.landing = prefix
         return session
 
     def mounted(self, prefix: str) -> ReviewSession | None:
@@ -942,8 +964,8 @@ class ReviewServer:
         # whenever that tab last made a request.
         last_seen = self.ctx.last_activity
         while not self.done_event.is_set():
-            mounts = self.ctx.all_mounts()
-            if any(m.channel.viewers() or m.session.listening for m in mounts):
+            viewers = any(channel.viewers() for channel in self.ctx.channels())
+            if viewers or any(m.session.listening for m in self.ctx.all_mounts()):
                 last_seen = time.time()
             last_seen = max(last_seen, self.ctx.last_activity)
             idle = time.time() - last_seen
@@ -963,7 +985,8 @@ class ReviewServer:
         # `/wait` parked in a session returns `ended` the same way.
         for mount in self.ctx.all_mounts():
             mount.session.close()
-            mount.channel.close()
+        for channel in self.ctx.channels():
+            channel.close()
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()

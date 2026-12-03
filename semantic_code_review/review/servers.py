@@ -56,6 +56,9 @@ SERVER_START_TIMEOUT = 60.0
 #: into the detached server for an existing run. `detach_server` appends
 #: it (with the resolved runs root) to its own argv to spawn the child.
 SERVE_RUN_FLAG = "--serve-run"
+#: The option that makes `scr pr` a stack's server with no layer open
+#: (ADR 0010): `--serve-stack <stack number>`.
+SERVE_STACK_FLAG = "--serve-stack"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -219,8 +222,13 @@ def spawn(run_dir: paths.RunDir, argv: Sequence[str], *, cwd: str) -> subprocess
     its stdio in `server.log`. Does not wait for it: see
     `await_server_info`.
     """
+    return spawn_logging_to(run_dir.server_log, argv, cwd=cwd)
+
+
+def spawn_logging_to(log_path: pathlib.Path, argv: Sequence[str], *, cwd: str) -> subprocess.Popen:
+    """`spawn`, with the child's stdio in `log_path`."""
     child_argv = [sys.executable, "-m", "semantic_code_review.cli", *argv]
-    with run_dir.server_log.open("ab") as log_file:
+    with log_path.open("ab") as log_file:
         return subprocess.Popen(
             child_argv,
             stdin=subprocess.DEVNULL,
@@ -237,9 +245,18 @@ def await_server_info(
     """Poll for the child's `server.json`; None if the child exits first
     or the timeout passes.
     """
+    return await_record(run_dir.server_json, child, timeout=timeout)
+
+
+def await_record(
+    record: pathlib.Path, child: subprocess.Popen, *, timeout: float = SERVER_START_TIMEOUT
+) -> stream.ServerInfo | None:
+    """Poll for the server record the child writes at `record`; None if
+    the child exits first or the timeout passes.
+    """
     deadline = time.time() + timeout
     while time.time() < deadline:
-        info = stream.read_server_info(run_dir)
+        info = stream.read_record(record)
         if info is not None:
             return info
         if child.poll() is not None:
@@ -381,6 +398,40 @@ def ensure_stack_layer(
     return LayerServed(url=info.url, opened_on_running=False)
 
 
+@dataclasses.dataclass(frozen=True)
+class StackServed:
+    """Where a stack's server answers, and whether it was already
+    running (rather than started by this call).
+    """
+
+    url: str
+    reused: bool
+
+
+def ensure_stack(record: pathlib.Path, child_argv: Sequence[str], *, program: str) -> StackServed | None:
+    """A stack's server of this build, found by `record`: a live one
+    reused, else one spawned detached from `child_argv` (`--serve-stack`
+    form) with no layer open, and awaited. A stack server of another
+    build is stopped first. None when the child exits before it is
+    reachable; its log tail is on stderr.
+    """
+    existing = clear_record(record, this=identity.this_build(), program=program, err=sys.stderr, holds="this stack")
+    if existing is not None:
+        sys.stderr.write(f"{program}: the stack's server is already running at {existing.url}\n")
+        sys.stderr.flush()
+        return StackServed(url=existing.url, reused=True)
+    log_path = record.with_suffix(".log")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    child = spawn_logging_to(log_path, child_argv, cwd=os.getcwd())
+    info = await_record(record, child)
+    if info is None:
+        sys.stderr.write(f"{program}: the stack's server did not start; its log is {log_path}:\n")
+        sys.stderr.write(_tail(log_path))
+        sys.stderr.flush()
+        return None
+    return StackServed(url=info.url, reused=False)
+
+
 def _open_layer(info: stream.ServerInfo, pr_number: int, *, program: str) -> str | None:
     """`POST /stack/open/<n>` to a running stack server: the layer's mount
     path, or None with the server's refusal on stderr.
@@ -409,20 +460,21 @@ def _tail(path: pathlib.Path, lines: int = 20) -> str:
 
 
 def argv_serving(argv: Sequence[str], slug: str) -> list[str]:
-    """A server's `argv` (`--serve-run` form) retargeted at the run `slug`
-    under the same runs root, every other option kept: what a stack's
-    server records for each layer it mounts (ADR 0010). The positional
-    PR number is left as it was: a `--serve-run` server reads its PR off
+    """A server's `argv` (`--serve-run` or `--serve-stack` form)
+    retargeted at the run `slug` under the same runs root, in
+    `--serve-run` form, every other option kept: what a stack's server
+    records for each layer it mounts (ADR 0010). The positional PR
+    number is left as it was: a `--serve-run` server reads its PR off
     the run's `meta.json`, not its arguments.
 
     Raises:
-        ValueError: `argv` has no `--serve-run`.
+        ValueError: `argv` has neither flag.
     """
     out = list(argv)
-    at = [i for i, arg in enumerate(out) if arg == SERVE_RUN_FLAG and i + 1 < len(out)]
+    at = [i for i, arg in enumerate(out) if arg in (SERVE_RUN_FLAG, SERVE_STACK_FLAG) and i + 1 < len(out)]
     if not at:
-        raise ValueError(f"not a {SERVE_RUN_FLAG} argv: {' '.join(out)}")
-    out[at[-1] + 1] = slug
+        raise ValueError(f"not a {SERVE_RUN_FLAG} or {SERVE_STACK_FLAG} argv: {' '.join(out)}")
+    out[at[-1] : at[-1] + 2] = [SERVE_RUN_FLAG, slug]
     return out
 
 
@@ -448,17 +500,21 @@ def _wait_for(predicate: Callable[[], bool], *, timeout: float) -> bool:
 __all__ = [
     "SERVER_START_TIMEOUT",
     "SERVE_RUN_FLAG",
+    "SERVE_STACK_FLAG",
     "STOP_GRACE",
     "CannotRestart",
     "LayerServed",
     "Probe",
     "Recorded",
+    "StackServed",
     "argv_serving",
+    "await_record",
     "await_server_info",
     "clear_for",
     "clear_record",
     "describe_build",
     "ensure_server",
+    "ensure_stack",
     "ensure_stack_layer",
     "pid_alive",
     "probe",
@@ -466,6 +522,7 @@ __all__ = [
     "recorded",
     "restart_argv",
     "spawn",
+    "spawn_logging_to",
     "stop",
     "stop_record",
 ]

@@ -1,9 +1,8 @@
 """The `scr pr` command: resolve a PR, materialise its run, detach the
 review server.
 
-Preflights ``gh``, resolves the PR number (picker, explicit, or the
-lowest open layer of a GitHub stack), materialises the [[run-directory]]
-and hands it to `runner.detach_server`, which spawns the server as a
+Preflights ``gh``, resolves the PR number (picker or explicit),
+materialises the [[run-directory]] and hands it to `runner.detach_server`, which spawns the server as a
 detached child and prints the viewer's URL and the run id (ADR 0009).
 The child — `scr pr … --serve-run <slug>` — serves with GitHub as the
 [[counterpart]]: Sends go into the reviewer's [[pending-review]] and
@@ -12,7 +11,8 @@ process: it has returned by then.
 
 A PR in a GitHub stack is served by its stack's server instead
 (`stack_server`, ADR 0010): one process for every layer opened, reached
-through `servers.ensure_stack_layer`.
+through `servers.ensure_stack_layer`. A stack's own number opens that
+server at the stack page with no layer open (`servers.ensure_stack`).
 
 The flow uses plain ``sys.stderr`` / ``sys.stdout`` for I/O so it's
 testable without a Typer dependency. ``cli/pr.py`` is the CLI wrapper
@@ -56,6 +56,9 @@ class PrFlowOptions:
     #: run because the repo's committed config is read from its base
     #: worktree, which exists only once the run is materialised.
     config_for: Callable[[paths.RunDir], ReviewConfig]
+    #: The settings of a stack's server started with no layer open: no
+    #: run exists to read a committed config from.
+    stack_config: Callable[[], ReviewConfig]
 
 
 def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = False) -> int:
@@ -70,10 +73,10 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
     Exit codes:
       0 — the server is reachable; stdout ends `viewer: <url>`, `run_id: <slug>`
           (with `foreground`, begins with them, and the session has ended).
+          A stack number has no run: stdout is the `viewer:` line alone.
       1 — graceful user-abort: no PR picked.
-      2 — error condition: missing ``gh``, fetch failed, a stack with no
-          open PRs, or the server did not start (its log is printed) or
-          would not open the layer.
+      2 — error condition: missing ``gh``, fetch failed, or the server
+          did not start (its log is printed) or would not open the layer.
     """
     try:
         preflight_gh()
@@ -81,12 +84,19 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
         _err(f"scr pr: {e}")
         return 2
 
-    if opts.number is None:
-        code, number = _resolve_pr_number(opts.repo)
-    else:
-        code, number = _resolve_stack_layer(opts.repo, opts.number)
+    number = opts.number
     if number is None:
-        return code or 1
+        code, number = _resolve_pr_number(opts.repo)
+        if number is None:
+            return code or 1
+    else:
+        try:
+            stack = fetch_stack(opts.repo, number)
+        except GhError as e:
+            _err(f"scr pr: {e}")
+            return 2
+        if stack is not None:
+            return _serve_stack(stack.number, opts, argv=argv, foreground=foreground)
 
     pr_url = f"https://github.com/{opts.repo}/pull/{number}"
     try:
@@ -126,10 +136,12 @@ def _serve_layer(
     foreground: bool,
 ) -> int:
     """Serve a stacked PR on its stack's server (ADR 0010)."""
-    if foreground:
-        return stack_server.serve_stack_foreground(run_dir, opts.config_for, cfg, argv=argv)
     stack_number = stack_routes.stack_number_of_run(run_dir)
     assert stack_number is not None  # the caller checked meta.json's stack
+    if foreground:
+        return stack_server.serve_stack_foreground(
+            repo=opts.repo, stack_number=stack_number, cfg=cfg, config_for=opts.config_for, argv=argv, layer=run_dir
+        )
     record = stack_routes.server_record_path(opts.runs_root, opts.repo, stack_number)
     served = servers.ensure_stack_layer(
         run_dir, number, record, runner.serve_argv(argv, cfg, run_dir), program="scr pr"
@@ -143,6 +155,42 @@ def _serve_layer(
             log.warning("could not open browser: %s", e)
     runner.print_run_id(run_dir, served.url)
     return 0
+
+
+def _serve_stack(stack_number: int, opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool) -> int:
+    """Serve a stack at its own page, with no layer open (ADR 0010)."""
+    cfg = opts.stack_config()
+    if foreground:
+        return stack_server.serve_stack_foreground(
+            repo=opts.repo, stack_number=stack_number, cfg=cfg, config_for=opts.config_for, argv=argv
+        )
+    record = stack_routes.server_record_path(opts.runs_root, opts.repo, stack_number)
+    served = servers.ensure_stack(record, stack_server.stack_argv(argv, cfg, stack_number), program="scr pr")
+    if served is None:
+        return 2
+    url = served.url + "/"
+    # A server this call started opens the browser itself.
+    if served.reused and cfg.open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not open browser: %s", e)
+    stack_server.print_stack_url(url)
+    return 0
+
+
+def serve_pr_stack(stack_number: int, opts: PrFlowOptions, *, argv: Sequence[str]) -> int:
+    """The detached server for a stack with no layer open: what `scr pr
+    --serve-stack` runs. `argv` is this process's own arguments.
+    """
+    return stack_server.serve_stack(
+        repo=opts.repo,
+        stack_number=stack_number,
+        runs_root=opts.runs_root,
+        cfg=opts.stack_config(),
+        config_for=opts.config_for,
+        argv=argv,
+    )
 
 
 def serve_pr_run(
@@ -159,7 +207,7 @@ def serve_pr_run(
         _err(f"scr pr: {run_dir.path} is not a run directory")
         return 2
     if stack_routes.stack_number_of_run(run_dir) is not None:
-        return stack_server.serve_stack(run_dir, config_for, argv=argv)
+        return stack_server.serve_layer(run_dir, config_for, argv=argv)
     try:
         sink = pending_review.for_run(run_dir)
     except ValueError as e:
@@ -196,32 +244,6 @@ def _resolve_pr_number(repo: str) -> tuple[int | None, int | None]:
     return None, picked
 
 
-def _resolve_stack_layer(repo: str, number: int) -> tuple[int | None, int | None]:
-    """Map `number` to a PR: itself when it isn't a stack, else the
-    stack's lowest open layer — the viewer's layer picker reaches the
-    rest.
-
-    Returns ``(exit_code, number)`` like `_resolve_pr_number`.
-    """
-    try:
-        stack = fetch_stack(repo, number)
-    except GhError as e:
-        _err(f"scr pr: {e}")
-        return 2, None
-    if stack is None:
-        return None, number
-    layers = stack.open_layers()
-    if not layers:
-        _err(f"scr pr: stack #{number} in {repo} has no open PRs")
-        return 2, None
-    first = layers[0]
-    _err(
-        f"scr pr: stack #{number} in {repo} — opening #{first.number}, the lowest of its {len(layers)} open PRs"
-        f" — {first.title}"
-    )
-    return None, first.number
-
-
 def _err(msg: str) -> None:
     """Write ``msg`` to stderr, appending a newline if missing, then flush."""
     if not msg.endswith("\n"):
@@ -230,4 +252,4 @@ def _err(msg: str) -> None:
     sys.stderr.flush()
 
 
-__all__ = ["PrFlowOptions", "run_pr_flow", "serve_pr_run"]
+__all__ = ["PrFlowOptions", "run_pr_flow", "serve_pr_run", "serve_pr_stack"]

@@ -5,7 +5,9 @@ mounted at `/pr/<n>`. `StackService` is what its root routes call: read
 the stack document beside the stack as it stands now, generate it, list
 the layers with how far each has been reviewed, and open a layer — which
 materialises its run and hands it to the server to mount
-(`LayerHost.open_run`).
+(`LayerHost.open_run`). The server starts a generation when it starts
+(`start_generation`), so the document is there, or on its way, for the
+first page.
 
 The document is `stack_doc_schema.document_path`, outside any run
 directory, so every layer reads the same one.
@@ -34,8 +36,9 @@ StackGenerator = Callable[
 
 #: How far a layer has been reviewed: an augmented run at its current
 #: head (`reviewed`), augmenting on this server now (`processing`),
-#: mounted without augmentation (`open`), or none of these.
-LayerStatus = Literal["reviewed", "processing", "open", "not-opened"]
+#: mounted without augmentation (`open`), an augmented run only at a head
+#: it has since moved from (`reviewed-earlier`), or none of these.
+LayerStatus = Literal["reviewed", "processing", "open", "reviewed-earlier", "not-opened"]
 
 
 class LayerHost(Protocol):
@@ -123,6 +126,9 @@ class StackService:
         self._generate = generate
         self._path = stack_doc_schema.document_path(runs_root, repo, stack_number)
         self._slot = threading.Lock()
+        # Whether a generation holds `_slot`, and why the last one failed.
+        self._generating = False
+        self._error: str | None = None
         # Opening materialises a run; one at a time, so two presses on the
         # same layer mount it once.
         self._opening = threading.Lock()
@@ -150,10 +156,40 @@ class StackService:
                 generation runs (`retry`); 502 when GitHub cannot be
                 asked; 404 when the stack is gone.
         """
+        self._take_slot()
+        return self._generate_and_release()
+
+    def start_generation(self, done: Callable[[], None]) -> None:
+        """Generate on a thread, as `generate` does, and call `done` when
+        it ends either way. The slot is taken before this returns, so a
+        page loaded at once reads `generating`. A failure is logged and
+        kept for `read` to report.
+
+        Raises:
+            StackError: as `generate`, for what is known before the call.
+        """
+        self._take_slot()
+
+        def run() -> None:
+            try:
+                self._generate_and_release()
+            except Exception:
+                log.exception("the stack document could not be written")
+            done()
+
+        threading.Thread(target=run, name="stack-document", daemon=True).start()
+
+    def _take_slot(self) -> None:
         if self._generate is None:
             raise StackError(409, "no LLM backend for this review (--no-augment)")
         if not self._slot.acquire(blocking=False):
             raise StackError(409, "the stack document is already being written", retry=True)
+        self._generating = True
+        self._error = None
+
+    def _generate_and_release(self) -> dict[str, Any]:
+        """`generate`'s body, holding the slot `_take_slot` took."""
+        assert self._generate is not None
         try:
             stack = self._current()
             try:
@@ -161,16 +197,20 @@ class StackService:
             except stack_doc_schema.StackDocumentCorrupt:
                 log.warning("stack document is unreadable — regenerating", exc_info=True)
                 existing = None
-            if existing is not None and existing.key == stack_doc_schema.stack_key(stack):
-                return self._payload(stack, existing)
-            try:
-                sources = github_stack.fetch_layer_sources(self.repo, stack)
-            except git_ops.GhError as e:
-                raise StackError(502, f"could not fetch the stack's layers: {e}") from e
-            doc = asyncio.run(self._generate(stack, sources))
-            stack_doc_schema.save_document(self._path, doc)
-            return self._payload(stack, doc)
+            if existing is None or existing.key != stack_doc_schema.stack_key(stack):
+                try:
+                    sources = github_stack.fetch_layer_sources(self.repo, stack)
+                except git_ops.GhError as e:
+                    raise StackError(502, f"could not fetch the stack's layers: {e}") from e
+                existing = asyncio.run(self._generate(stack, sources))
+                stack_doc_schema.save_document(self._path, existing)
+            self._generating = False
+            return self._payload(stack, existing)
+        except Exception as e:
+            self._error = str(e)
+            raise
         finally:
+            self._generating = False
             self._slot.release()
 
     def open_layer(self, pr_number: int) -> dict[str, Any]:
@@ -209,16 +249,18 @@ class StackService:
     def _status(self, layer: github_stack.StackLayer) -> LayerStatus:
         if self._host.processing(layer.number):
             return "processing"
-        if _reviewed_on_disk(self._runs_root, self.repo, layer):
+        on_disk = _reviewed_on_disk(self._runs_root, self.repo, layer)
+        if on_disk == "current":
             return "reviewed"
         if self._host.mounted(layer.number) is not None:
             return "open"
-        return "not-opened"
+        return "not-opened" if on_disk is None else "reviewed-earlier"
 
     def _payload(self, stack: github_stack.PrStack, doc: stack_doc_schema.StackDocument | None) -> dict[str, Any]:
         summaries = {} if doc is None else {entry.number: entry.summary for entry in doc.layers}
         return {
             "number": stack.number,
+            "repo": self.repo,
             "layers": [
                 {
                     "number": layer.number,
@@ -234,14 +276,20 @@ class StackService:
             "document": None if doc is None else doc.model_dump(mode="json"),
             "stale": doc is not None and doc.key != stack_doc_schema.stack_key(stack),
             "can_generate": self._generate is not None,
+            "generating": self._generating,
+            "error": self._error,
         }
 
 
-def _reviewed_on_disk(runs_root: pathlib.Path, repo: str, layer: github_stack.StackLayer) -> bool:
-    """Whether a run of `layer` at its current head has its augmentation
-    sidecar. Run directories are `<owner>-<name>-pr<n>-<hash>`.
+def _reviewed_on_disk(
+    runs_root: pathlib.Path, repo: str, layer: github_stack.StackLayer
+) -> Literal["current", "earlier"] | None:
+    """Whether a run of `layer` has its augmentation sidecar: at the
+    layer's current head, only at another head, or not at all. Run
+    directories are `<owner>-<name>-pr<n>-<hash>`.
     """
     owner, name = repo.split("/", 1)
+    found: Literal["earlier"] | None = None
     for path in runs_root.glob(f"{owner}-{name}-pr{layer.number}-*"):
         run_dir = paths.RunDir(path)
         if not run_dir.sidecar.exists():
@@ -252,8 +300,9 @@ def _reviewed_on_disk(runs_root: pathlib.Path, repo: str, layer: github_stack.St
             log.warning("unreadable meta.json in %s", path, exc_info=True)
             continue
         if meta.get("headRefOid") == layer.head_sha:
-            return True
-    return False
+            return "current"
+        found = "earlier"
+    return found
 
 
 __all__ = [

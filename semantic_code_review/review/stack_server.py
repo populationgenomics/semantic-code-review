@@ -1,10 +1,11 @@
 """A GitHub stack's review server (ADR 0010): one process, a session per
 layer opened.
 
-`scr pr` on a stacked PR starts this (or reaches a running one) instead
-of a single-run server. It mounts each layer the reviewer opens at
-`/pr/<n>`, augments that layer on a thread of its own, and serves the
-stack routes at its root. Its record is `stack.server_record_path`; each
+`scr pr` on a stacked PR or a stack number starts this (or reaches a
+running one) instead of a single-run server. It serves the stack page
+and the stack routes at its root, starts the stack document's generation
+when it starts, mounts each layer the reviewer opens at `/pr/<n>`, and
+augments that layer on a thread of its own. Its record is `stack.server_record_path`; each
 mounted layer's run directory also gets a `server.json` naming the
 layer's mount, so `--wait`, `scr comment` and `scr runs` reach a layer
 as they reach any run. Every record is removed when the server stops.
@@ -167,6 +168,15 @@ class StackServer:
             publish("done", {"reason": "augment-complete"})
         self.srv.publish_all("stack-status", {"pr": number})
 
+    def start_guide(self) -> None:
+        """Start generating the stack document if it is missing or stale;
+        every page is told when the generation ends. Nothing to do
+        without an LLM backend.
+        """
+        if not self._cfg.augment:
+            return
+        self.service.start_generation(lambda: self.srv.publish_all("stack-status", {}))
+
     def remove_records(self) -> None:
         """Remove the stack record and every layer's `server.json`."""
         with self._lock:
@@ -177,33 +187,33 @@ class StackServer:
 
 
 def serve_stack(
-    run_dir: paths.RunDir,
-    config_for: ConfigFor,
     *,
+    repo: str,
+    stack_number: int,
+    runs_root: pathlib.Path,
+    cfg: ReviewConfig,
+    config_for: ConfigFor,
     argv: Sequence[str],
+    layer: paths.RunDir | None = None,
     on_ready: Callable[[str], None] | None = None,
 ) -> int:
-    """Serve `run_dir`'s stack, with `run_dir`'s layer open, until the
-    tabs of every layer have been gone for the idle period. What `scr pr
-    --serve-run` runs for a stacked PR.
+    """Serve stack `stack_number` of `repo` until the tabs of every page
+    have been gone for the idle period: what `scr pr --serve-stack` runs,
+    and `scr pr --serve-run` for a stacked PR. With `layer`, that layer's
+    run is open from the start and is where the browser lands; without,
+    the stack page.
 
-    `argv` is the serving process's own arguments; each layer's record
-    holds it retargeted at that layer (`servers.argv_serving`), so `scr
-    runs restart <layer run>` brings the server back with that layer
-    open. `on_ready` runs with the layer's URL once it is mounted.
-
-    Raises:
-        ValueError: `run_dir` is not a layer of a stack.
+    `cfg` gives the server-wide settings. `argv` is the serving process's
+    own arguments; each layer's record holds it retargeted at that layer
+    (`servers.argv_serving`), so `scr runs restart <layer run>` brings
+    the server back with that layer open. `on_ready` runs with the
+    landing URL once the server answers.
     """
-    stack_number = stack_routes.stack_number_of_run(run_dir)
-    if stack_number is None:
-        raise ValueError(f"{run_dir.slug} is not in a GitHub stack")
     signal.signal(signal.SIGTERM, runner.exit_on_sigterm)
-    cfg = config_for(run_dir)
     server = StackServer(
-        repo=stack_routes.repo_of_run(run_dir),
+        repo=repo,
         stack_number=stack_number,
-        runs_root=run_dir.path.parent,
+        runs_root=runs_root,
         cfg=cfg,
         config_for=config_for,
         argv=argv,
@@ -213,7 +223,8 @@ def serve_stack(
     try:
         server.record.parent.mkdir(parents=True, exist_ok=True)
         runner.write_record(server.record, srv.info)
-        url = srv.url() + server.open_run(run_dir)
+        server.start_guide()
+        url = srv.url() + (server.open_run(layer) if layer is not None else "/")
         sys.stderr.write(f"scr pr: stack #{stack_number} listening on {srv.url()}\n")
         sys.stderr.flush()
         if on_ready is not None:
@@ -234,30 +245,84 @@ def serve_stack(
     return 0
 
 
-def serve_stack_foreground(
-    run_dir: paths.RunDir, config_for: ConfigFor, cfg: ReviewConfig, *, argv: Sequence[str]
-) -> int:
-    """`scr pr --foreground` on a stacked PR: serve the stack in this
-    process, stopping any server already holding it, whatever its build.
-    Stdout begins with the `viewer:` / `run_id:` lines.
+def serve_layer(run_dir: paths.RunDir, config_for: ConfigFor, *, argv: Sequence[str]) -> int:
+    """`serve_stack` for the stack `run_dir` is a layer of, with that
+    layer open.
+
+    Raises:
+        ValueError: `run_dir` is not a layer of a stack.
     """
     stack_number = stack_routes.stack_number_of_run(run_dir)
     if stack_number is None:
         raise ValueError(f"{run_dir.slug} is not in a GitHub stack")
-    record = stack_routes.server_record_path(run_dir.path.parent, stack_routes.repo_of_run(run_dir), stack_number)
-    servers.clear_record(
-        record, this=identity.this_build(), program="scr pr", err=sys.stderr, reuse=False, holds="this stack"
+    return serve_stack(
+        repo=stack_routes.repo_of_run(run_dir),
+        stack_number=stack_number,
+        runs_root=run_dir.path.parent,
+        cfg=config_for(run_dir),
+        config_for=config_for,
+        argv=argv,
+        layer=run_dir,
     )
-    servers.clear_for(run_dir, this=identity.this_build(), program="scr pr", err=sys.stderr, reuse=False)
-    record_argv = runner.serve_argv([a for a in argv if a != runner.FOREGROUND_FLAG], cfg, run_dir)
+
+
+def serve_stack_foreground(
+    *,
+    repo: str,
+    stack_number: int,
+    cfg: ReviewConfig,
+    config_for: ConfigFor,
+    argv: Sequence[str],
+    layer: paths.RunDir | None = None,
+) -> int:
+    """`scr pr --foreground` on a stacked PR or a stack number: serve the
+    stack in this process, stopping any server already holding it,
+    whatever its build. Stdout begins with the `viewer:` line, and the
+    `run_id:` line when a layer is open.
+    """
+    runs_root = cfg.runs_root
+    record = stack_routes.server_record_path(runs_root, repo, stack_number)
+    this = identity.this_build()
+    servers.clear_record(record, this=this, program="scr pr", err=sys.stderr, reuse=False, holds="this stack")
+    args = [a for a in argv if a != runner.FOREGROUND_FLAG]
+    if layer is not None:
+        servers.clear_for(layer, this=this, program="scr pr", err=sys.stderr, reuse=False)
+        record_argv = runner.serve_argv(args, cfg, layer)
+        on_ready: Callable[[str], None] = functools.partial(runner.print_run_id, layer)
+    else:
+        record_argv = stack_argv(args, cfg, stack_number)
+        on_ready = print_stack_url
     try:
         return serve_stack(
-            run_dir, config_for, argv=record_argv, on_ready=lambda url: runner.print_run_id(run_dir, url)
+            repo=repo,
+            stack_number=stack_number,
+            runs_root=runs_root,
+            cfg=cfg,
+            config_for=config_for,
+            argv=record_argv,
+            layer=layer,
+            on_ready=on_ready,
         )
     except KeyboardInterrupt:
         sys.stderr.write("scr pr: interrupted; the server has stopped\n")
         sys.stderr.flush()
         return 0
+
+
+def stack_argv(argv: Sequence[str], cfg: ReviewConfig, stack_number: int) -> list[str]:
+    """The arguments that make an invocation's `argv` a stack's server
+    with no layer open: `--runs-root <resolved> --serve-stack <n>`
+    appended.
+    """
+    return [*argv, "--runs-root", str(cfg.runs_root), servers.SERVE_STACK_FLAG, str(stack_number)]
+
+
+def print_stack_url(url: str) -> None:
+    """The stdout line a caller reads for a stack opened at its own page:
+    there is no run, so no `run_id:` follows.
+    """
+    sys.stdout.write(f"viewer: {url}\n")
+    sys.stdout.flush()
 
 
 def _trace_path(runs_root: pathlib.Path, repo: str, stack_number: int) -> pathlib.Path:
@@ -284,4 +349,11 @@ def _stack_generator(cfg: ReviewConfig, trace_path: pathlib.Path) -> stack_route
     return generate
 
 
-__all__ = ["StackServer", "serve_stack", "serve_stack_foreground"]
+__all__ = [
+    "StackServer",
+    "print_stack_url",
+    "serve_layer",
+    "serve_stack",
+    "serve_stack_foreground",
+    "stack_argv",
+]

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import pathlib
 import queue
+import threading
 import types
 import urllib.error
 import urllib.request
@@ -177,7 +178,7 @@ def test_a_layers_status_reads_the_server_then_the_runs_on_disk(tmp_path, monkey
     old = _run_dir(tmp_path, 4, {"headRefOid": "0" * 40})
     old.sidecar.write_text("{}", encoding="utf-8")
     statuses = [x["status"] for x in _service(tmp_path, host=host).read()["layers"]]
-    assert statuses == ["processing", "reviewed", "open", "not-opened", "not-opened"]
+    assert statuses == ["processing", "reviewed", "open", "reviewed-earlier", "not-opened"]
 
 
 def test_open_layer_materialises_and_mounts_a_layer_once(tmp_path, monkeypatch, stack) -> None:
@@ -269,12 +270,80 @@ def test_a_mount_routes_to_its_own_session(stack_srv) -> None:
     assert "#7 is not open" in body["error"]
 
 
-def test_a_mounts_page_names_its_endpoint_and_the_root_sends_to_the_first(stack_srv) -> None:
+def test_a_mounts_page_names_its_endpoint_and_the_root_is_the_stack_page(stack_srv) -> None:
     with urllib.request.urlopen(f"{stack_srv.url()}/pr/2/", timeout=5) as r:
         page = r.read().decode()
     assert '<meta name="scr-session-endpoint" content="/pr/2">' in page
+    assert 'name="scr-page"' not in page
     with urllib.request.urlopen(f"{stack_srv.url()}/", timeout=5) as r:
-        assert r.url.endswith("/pr/1/")
+        root = r.read().decode()
+    assert '<meta name="scr-page" content="stack">' in root
+    assert '<meta name="scr-session-endpoint" content="">' in root
+
+
+def test_the_stack_page_has_the_readers_preferences(stack_srv) -> None:
+    req = urllib.request.Request(
+        f"{stack_srv.url()}/prefs",
+        data=json.dumps({"scr-stack-rail-open": True}).encode(),
+        method="PATCH",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert r.status == 200
+    assert _get(f"{stack_srv.url()}/prefs") == (200, {"scr-stack-rail-open": True})
+    # The same store a layer's page reads.
+    assert _get(f"{stack_srv.url()}/pr/1/prefs") == (200, {"scr-stack-rail-open": True})
+
+
+def test_the_stack_page_is_a_viewer_and_hears_stack_wide_events(stack_srv) -> None:
+    channel = stack_srv.ctx.stack_channel
+    q: queue.Queue = queue.Queue()
+    channel.subscribers.append(q)
+    _, health = _get(f"{stack_srv.url()}/health")
+    assert health["viewers"] == 1
+    stack_srv.publish_all("stack-status", {})
+    assert q.get(timeout=5).event_type == "stack-status"
+    assert channel.buffer == []
+
+
+def test_a_generation_started_by_the_server_shows_until_it_ends(tmp_path, monkeypatch, stack) -> None:
+    _GitHub(monkeypatch, stack)
+    release = threading.Event()
+    ended = threading.Event()
+
+    async def slow(stack, sources):
+        release.wait(timeout=5)
+        return _doc(stack)
+
+    service = _service(tmp_path, slow)
+    service.start_generation(ended.set)
+    assert service.read()["generating"] is True
+    with pytest.raises(stack_routes.StackError, match="already being written"):
+        service.generate()
+    release.set()
+    assert ended.wait(timeout=5)
+    payload = service.read()
+    assert (payload["generating"], payload["error"], payload["document"]["arc"]) == (False, None, "the arc")
+
+
+def test_a_failed_generation_is_reported_and_a_retry_clears_it(tmp_path, monkeypatch, stack) -> None:
+    _GitHub(monkeypatch, stack)
+    ended = threading.Event()
+    calls = 0
+
+    async def flaky(stack, sources):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("backend down")
+        return _doc(stack)
+
+    service = _service(tmp_path, flaky)
+    service.start_generation(ended.set)
+    assert ended.wait(timeout=5)
+    payload = service.read()
+    assert (payload["generating"], payload["error"], payload["document"]) == (False, "backend down", None)
+    assert service.generate()["error"] is None
 
 
 def test_health_under_a_mount_is_that_layers(stack_srv) -> None:
@@ -397,3 +466,33 @@ def test_a_running_stack_server_is_asked_to_open_the_layer(reach) -> None:
 def test_with_no_stack_server_one_is_started_with_the_layer(reach) -> None:
     assert _ensure(reach) == servers.LayerServed(url="http://new/pr/5", opened_on_running=False)
     assert reach.spawned == [["pr", "argv"]]
+
+
+def test_a_stack_served_with_no_layer_lands_on_its_page_and_leaves_no_record(tmp_path, monkeypatch, stack) -> None:
+    _GitHub(monkeypatch, stack)
+    cfg = ReviewConfig(runs_root=tmp_path, augment=False, open_browser=False, timeout=0)
+    record = stack_routes.server_record_path(tmp_path, "o/r", 9)
+    seen: dict = {}
+
+    def on_ready(url: str) -> None:
+        seen["url"] = url
+        seen["recorded"] = stream.read_record(record).url
+        with urllib.request.urlopen(url, timeout=5) as r:
+            seen["page"] = r.read().decode()
+        seen["stack"] = _get(url + "stack")
+
+    code = stack_server.serve_stack(
+        repo="o/r",
+        stack_number=9,
+        runs_root=tmp_path,
+        cfg=cfg,
+        config_for=lambda _rd: cfg,
+        argv=stack_server.stack_argv(["pr", "o/r", "9"], cfg, 9),
+        on_ready=on_ready,
+    )
+    assert code == 0
+    assert seen["url"] == seen["recorded"] + "/"
+    assert 'content="stack"' in seen["page"]
+    status, payload = seen["stack"]
+    assert (status, payload["repo"], payload["generating"]) == (200, "o/r", False)
+    assert not record.exists()

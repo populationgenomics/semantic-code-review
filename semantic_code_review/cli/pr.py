@@ -16,10 +16,11 @@ from pathlib import Path
 import typer
 
 from .. import paths
+from ..config import ScrConfig
 from ..paths import default_runs_root
 from ..review import runner, servers
 from ..review.config import ReviewConfig
-from ..review.pr_flow import PrFlowOptions, run_pr_flow, serve_pr_run
+from ..review.pr_flow import PrFlowOptions, run_pr_flow, serve_pr_run, serve_pr_stack
 from . import app
 from ._shared import (
     configure_logging,
@@ -36,7 +37,7 @@ def pr(
     number: int = typer.Argument(
         None,
         help=(
-            "PR number, or a GitHub stack number to open the stack at its lowest open PR. "
+            "PR number, or a GitHub stack number to open the stack's own page. "
             "Omit to enumerate open PRs requesting your review; "
             "if exactly one matches it's used, otherwise a picker prompts."
         ),
@@ -92,6 +93,7 @@ def pr(
         ),
     ),
     serve_run: str = typer.Option(None, servers.SERVE_RUN_FLAG, hidden=True),
+    serve_stack: int = typer.Option(None, servers.SERVE_STACK_FLAG, hidden=True),
 ) -> None:
     """Review a GitHub PR in the browser; returns at once with the run id.
 
@@ -103,6 +105,9 @@ def pr(
     if foreground and serve_run is not None:
         typer.echo(f"scr pr: {runner.FOREGROUND_FLAG} and {servers.SERVE_RUN_FLAG} are mutually exclusive", err=True)
         raise typer.Exit(code=2)
+    if serve_stack is not None and (foreground or serve_run is not None):
+        typer.echo(f"scr pr: {servers.SERVE_STACK_FLAG} is the server's own flag and takes no other mode", err=True)
+        raise typer.Exit(code=2)
 
     runs_root = runs_root or default_runs_root()
     # The committed file cannot set the backend, model or credentials, so
@@ -113,12 +118,7 @@ def pr(
     model = cfg.resolve_model(backend=backend, cli_value=model)
     client = select_client(cfg, backend, model=model) if augment else None
 
-    def config_for(run_dir: paths.RunDir) -> ReviewConfig:
-        """The review settings, reading the repo's committed config from
-        the PR's base commit: the branch the PR merges into decides how
-        it is reviewed, not the PR, and not whatever the cwd holds.
-        """
-        settled = load_config(repo=repo, committed_path=paths.committed_config_path(run_dir.base))
+    def settings(settled: ScrConfig) -> ReviewConfig:
         return ReviewConfig(
             runs_root=runs_root,
             augment=augment,
@@ -137,9 +137,25 @@ def pr(
             debug=debug,
         )
 
+    def config_for(run_dir: paths.RunDir) -> ReviewConfig:
+        """The review settings, reading the repo's committed config from
+        the PR's base commit: the branch the PR merges into decides how
+        it is reviewed, not the PR, and not whatever the cwd holds.
+        """
+        return settings(load_config(repo=repo, committed_path=paths.committed_config_path(run_dir.base)))
+
     if serve_run is not None:
         run_dir = paths.RunDir(runs_root / serve_run)
         raise typer.Exit(code=serve_pr_run(run_dir, config_for, argv=sys.argv[1:]))
 
-    opts = PrFlowOptions(repo=repo, number=number, runs_root=runs_root, config_for=config_for)
+    opts = PrFlowOptions(
+        repo=repo,
+        number=number,
+        runs_root=runs_root,
+        config_for=config_for,
+        # No committed config: a stack's own page belongs to no one PR's base.
+        stack_config=lambda: settings(cfg),
+    )
+    if serve_stack is not None:
+        raise typer.Exit(code=serve_pr_stack(serve_stack, opts, argv=sys.argv[1:]))
     raise typer.Exit(code=run_pr_flow(opts, argv=sys.argv[1:], foreground=foreground))

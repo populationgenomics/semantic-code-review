@@ -90,6 +90,10 @@ def _wait_until(predicate, *, what: str, timeout: float) -> None:
     raise AssertionError(f"timed out waiting for {what}")
 
 
+def _no_stack() -> ReviewConfig:
+    raise AssertionError("this PR is not in a stack")
+
+
 def _run_pr(runs_root: Path, *, idle_timeout: int, foreground: bool = False) -> int:
     argv = ["pr", "o/r", "--no-augment", "--no-open", "--timeout", str(idle_timeout)]
     if foreground:
@@ -101,6 +105,7 @@ def _run_pr(runs_root: Path, *, idle_timeout: int, foreground: bool = False) -> 
         config_for=lambda _run_dir: ReviewConfig(
             runs_root=runs_root, augment=False, open_browser=False, timeout=idle_timeout
         ),
+        stack_config=_no_stack,
     )
     with (
         patch.object(pr_flow, "preflight_gh", lambda: None),
