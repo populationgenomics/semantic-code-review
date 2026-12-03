@@ -19,7 +19,8 @@
 // markdown-it + DOMPurify path, as the explainer's prose does. State is
 // never carried by colour alone: a bead's fill and shape say how far the
 // layer has been reviewed and whether it is still open, its size the
-// weight, and every bead's tooltip and label say the same in words.
+// weight; its hover card shows the layer's row of the stack page, which
+// says the same in words, as does its accessible name.
 
 import { renderMarkdown } from "./console_render";
 import { LayoutDividers } from "./layout_dividers";
@@ -40,6 +41,8 @@ let _opening: number | null = null;
 // Per layer: the error from the last attempt to open it, shown beside it.
 let _openErrors: Record<number, string> = Object.create(null);
 let _rail: HTMLElement | null = null;
+// The hover card of the bead under the pointer or the focus.
+let _card: HTMLElement | null = null;
 // The document's key listener outlives any one rail; bound once.
 let _keysBound = false;
 
@@ -231,6 +234,8 @@ function _setRailOpen(open: boolean): void {
 
 function _renderRail(): void {
   if (_rail === null) return;
+  // The beads are rebuilt; a card anchored to one would be left behind.
+  _hideCard();
   const open = _railOpen();
   _rail.classList.toggle("open", open);
   _rail.replaceChildren();
@@ -293,21 +298,45 @@ function _railItem(layer: StackLayer, position: number, open: boolean): HTMLElem
   const current = layer.number === _pr;
   const li = _el("li", `stack-rail-item${current ? " stack-rail-current" : ""}`);
   const btn = _el("button", "stack-rail-pick");
-  btn.title = _layerTooltip(layer, position);
-  btn.setAttribute("aria-label", btn.title);
+  const err = _openErrors[layer.number];
+  btn.setAttribute("aria-label", _layerLabel(layer, position) + (err ? `\n${err}` : ""));
   if (current) btn.setAttribute("aria-current", "page");
   btn.addEventListener("click", () => void openLayer(layer.number));
-  btn.appendChild(_el("span", "stack-rail-pointer", current ? "▶" : ""));
+  for (const type of ["mouseenter", "focus"]) btn.addEventListener(type, () => _showCard(layer, position, btn));
+  for (const type of ["mouseleave", "blur"]) btn.addEventListener(type, _hideCard);
   btn.appendChild(_bead(layer));
   if (open) {
     btn.appendChild(_el("span", "stack-layer-number", `#${layer.number}`));
     btn.appendChild(_el("span", "stack-rail-summary", layer.summary || layer.title));
   }
   li.appendChild(btn);
-  const err = _openErrors[layer.number];
   if (err && open) li.appendChild(_el("p", "explainer-status explainer-error", err));
-  else if (err) btn.title += `\n${err}`;
   return li;
+}
+
+/** Show `layer`'s hover card beside its bead: its row of the stack page
+ *  — number, title, status, state, weight and contribution. On the body
+ *  rather than in the rail, which clips what overflows it. */
+function _showCard(layer: StackLayer, position: number, anchor: HTMLElement): void {
+  _hideCard();
+  if (_rail === null) return;
+  const card = _el("div", "stack-card");
+  card.setAttribute("role", "tooltip");
+  const entry = _entry(layer.number);
+  const row = entry === null ? _layerRow(layer) : _documentRow(entry, layer);
+  row.querySelector(".stack-layer-head")?.prepend(_el("span", "stack-card-pos", `${position}.`));
+  card.appendChild(row);
+  document.body.appendChild(card);
+  const at = anchor.getBoundingClientRect();
+  const room = window.innerHeight - card.getBoundingClientRect().height - 8;
+  card.style.left = `${Math.round(_rail.getBoundingClientRect().right + 8)}px`;
+  card.style.top = `${Math.round(Math.max(8, Math.min(at.top - 8, room)))}px`;
+  _card = card;
+}
+
+function _hideCard(): void {
+  _card?.remove();
+  _card = null;
 }
 
 /** A layer's bead. Fill: how far it has been reviewed. Square: merged or
@@ -321,8 +350,8 @@ function _bead(layer: StackLayer): HTMLElement {
   return bead;
 }
 
-/** Everything a bead encodes, in words. */
-function _layerTooltip(layer: StackLayer, position: number): string {
+/** Everything a bead encodes, in words: its accessible name. */
+function _layerLabel(layer: StackLayer, position: number): string {
   const lines = [`${position}. #${layer.number} ${layer.title}`];
   const status = _opening === layer.number ? "opening…" : _STATUSES[layer.status].label;
   const bits = [layer.number === _pr ? `this PR, ${status}` : status];
@@ -412,18 +441,21 @@ function renderPage(): HTMLElement {
 function _renderLayers(doc: StackDocument, payload: StackPayload): HTMLElement {
   const now = new Map(payload.layers.map((l) => [l.number, l]));
   const list = _el("ol", "stack-layers");
-  for (const entry of doc.layers) {
-    const layer = now.get(entry.number);
-    const li = layer ? _layerRow(layer) : _goneRow(entry);
-    if (entry.weight) li.querySelector(".stack-layer-head")?.appendChild(_weightBadge(entry));
-    if (entry.contribution) li.appendChild(_markdown(entry.contribution, "stack-layer-body"));
-    else li.appendChild(_el("p", "explainer-status", "No entry from the model for this layer."));
-    if (entry.builds_on.length > 0) {
-      li.appendChild(_el("p", "stack-builds-on", `Builds on ${entry.builds_on.map((n) => `#${n}`).join(", ")}`));
-    }
-    list.appendChild(li);
-  }
+  for (const entry of doc.layers) list.appendChild(_documentRow(entry, now.get(entry.number)));
   return list;
+}
+
+/** A layer's entry in the document: its row, weight, contribution and
+ *  what it builds on. `layer` is absent when the stack no longer holds it. */
+function _documentRow(entry: StackDocumentLayer, layer: StackLayer | undefined): HTMLElement {
+  const li = layer ? _layerRow(layer) : _goneRow(entry);
+  if (entry.weight) li.querySelector(".stack-layer-head")?.appendChild(_weightBadge(entry));
+  if (entry.contribution) li.appendChild(_markdown(entry.contribution, "stack-layer-body"));
+  else li.appendChild(_el("p", "explainer-status", "No entry from the model for this layer."));
+  if (entry.builds_on.length > 0) {
+    li.appendChild(_el("p", "stack-builds-on", `Builds on ${entry.builds_on.map((n) => `#${n}`).join(", ")}`));
+  }
+  return li;
 }
 
 function _weightBadge(entry: StackDocumentLayer): HTMLElement {

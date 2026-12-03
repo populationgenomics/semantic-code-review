@@ -106,20 +106,35 @@ describe("the rail", () => {
     ]);
   });
 
-  test("every bead says in words what it encodes", async () => {
+  test("every bead's name says in words what it encodes", async () => {
     await start(2);
-    const titles = [...rail().querySelectorAll<HTMLElement>(".stack-rail-pick")].map((b) => b.title);
-    expect(titles[0]).toBe("1. #1 schema\nreviewed · merged · core weight\nDefines the case schema");
-    expect(titles[1]).toBe("2. #2 loader\nthis PR, processing · mechanical weight\nLoads cases from disk");
-    expect(titles[2]).toBe("3. #3 judge\nnot opened");
-    expect(titles[3]).toContain("reviewed at an earlier head");
-    expect(rail().querySelectorAll(".stack-rail-pick")[1].getAttribute("aria-label")).toBe(titles[1]);
+    const names = [...rail().querySelectorAll(".stack-rail-pick")].map((b) => b.getAttribute("aria-label"));
+    expect(names[0]).toBe("1. #1 schema\nreviewed · merged · core weight\nDefines the case schema");
+    expect(names[1]).toBe("2. #2 loader\nthis PR, processing · mechanical weight\nLoads cases from disk");
+    expect(names[2]).toBe("3. #3 judge\nnot opened");
+    expect(names[3]).toContain("reviewed at an earlier head");
   });
 
-  test("marks the current layer with a pointer, and the stack icon on the stack page", async () => {
+  test("hovering a bead shows the layer's row of the stack page, and leaving hides it", async () => {
+    await start(2);
+    const picks = rail().querySelectorAll<HTMLElement>(".stack-rail-pick");
+    picks[0].dispatchEvent(new MouseEvent("mouseenter"));
+    const card = document.querySelector(".stack-card") as HTMLElement;
+    expect(card.parentElement).toBe(document.body);
+    expect(card.querySelector(".stack-layer-head")?.textContent).toBe("1.#1schema✓ reviewedmerged● core");
+    expect(card.querySelector(".stack-layer-body")?.textContent?.trim()).toBe("The schema.");
+    picks[0].dispatchEvent(new MouseEvent("mouseleave"));
+    expect(document.querySelector(".stack-card")).toBeNull();
+    // A layer the guide has no entry for still has its row; focus shows it too.
+    picks[2].dispatchEvent(new FocusEvent("focus"));
+    expect(document.querySelector(".stack-card .stack-layer-head")?.textContent).toBe("3.#3judge○ not opened");
+    expect(document.querySelectorAll(".stack-card")).toHaveLength(1);
+  });
+
+  test("marks the current layer's row, and the stack icon's on the stack page", async () => {
     await start(2);
     const items = [...rail().querySelectorAll(".stack-rail-item")];
-    expect(items.map((li) => li.querySelector(".stack-rail-pointer")?.textContent)).toEqual(["", "▶", "", ""]);
+    expect(items.map((li) => li.classList.contains("stack-rail-current"))).toEqual([false, true, false, false]);
     expect(items[1].querySelector(".stack-rail-pick")?.getAttribute("aria-current")).toBe("page");
     expect(rail().querySelector(".stack-rail-home")?.getAttribute("aria-current")).toBeNull();
     document.querySelector(".stack-rail")?.remove();
@@ -168,12 +183,15 @@ describe("the rail", () => {
     expect(navigated).toEqual([]);
   });
 
-  test("a failed open stays put and says why on the bead", async () => {
+  test("a failed open stays put and says why on the bead and in its card", async () => {
     serve(payload(), () => respond({ error: "could not fetch #3" }, 502));
     await start(2);
     await Stack.openLayer(3);
     expect(navigated).toEqual([]);
-    expect(rail().querySelectorAll<HTMLElement>(".stack-rail-pick")[2].title).toContain("could not fetch #3");
+    const pick = rail().querySelectorAll<HTMLElement>(".stack-rail-pick")[2];
+    expect(pick.getAttribute("aria-label")).toContain("could not fetch #3");
+    pick.dispatchEvent(new MouseEvent("mouseenter"));
+    expect(document.querySelector(".stack-card .explainer-error")?.textContent).toBe("could not fetch #3");
   });
 
   test("the next page draws from the stack this one read, before it asks", async () => {
@@ -183,7 +201,7 @@ describe("the rail", () => {
     Stack.init(3, { onChange: () => {}, navigate: () => {} });
     Stack.mountRail(document.querySelector(".layout")!);
     expect(rail().querySelectorAll(".stack-bead")).toHaveLength(4);
-    expect(rail().querySelector('[aria-current="page"]')?.getAttribute("title")).toContain("#3 judge");
+    expect(rail().querySelector('[aria-current="page"]')?.getAttribute("aria-label")).toContain("#3 judge");
   });
 
   test.each([
