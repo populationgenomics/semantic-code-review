@@ -1,25 +1,36 @@
-// A GitHub stack (ADR 0010): the layer picker in the top bar, and the
-// stack guide at the top of overview mode.
+// A GitHub stack (ADR 0010): the rail down the left of every page of a
+// stack's server, the stack page's document, and a layer's own slice of
+// that document in overview mode.
 //
-// The stack's server mounts each layer's session at `/pr/<n>` and serves
-// the stack routes at its root, outside any mount: `GET /stack` (the
-// layers as GitHub reports them now, each one's review status, the
-// shared document and whether it is stale), `POST /stack` (generate the
-// document, press-triggered) and `POST /stack/open/<n>` (mount a layer,
-// starting its augmentation). Opening a layer moves this tab to its
-// mount; the server is the same, so nothing is spawned.
+// The stack's server serves the stack page at `/`, mounts each layer's
+// session at `/pr/<n>`, and serves the stack routes at its root, outside
+// any mount: `GET /stack` (the layers as GitHub reports them now, each
+// one's review status, the shared document, whether it is stale or being
+// written), `POST /stack` (generate the document) and
+// `POST /stack/open/<n>` (mount a layer, starting its augmentation).
+// Every page shows one subject, the stack or one layer; the rail says
+// which and is the way between them. Moving is a navigation: the server
+// is the same, so nothing is spawned.
+//
+// The payload is kept in sessionStorage, so the page a navigation lands
+// on draws the rail before it has asked the server anything.
 //
 // Model text (arc, contributions, notes) goes through the shared
-// markdown-it + DOMPurify path, as the explainer's prose does. A layer's
-// weight and status are each carried by a glyph and a word, never by
-// colour alone.
+// markdown-it + DOMPurify path, as the explainer's prose does. State is
+// never carried by colour alone: a bead's fill and shape say how far the
+// layer has been reviewed and whether it is still open, its size the
+// weight, and every bead's tooltip and label say the same in words.
 
 import { renderMarkdown } from "./console_render";
+import { LayoutDividers } from "./layout_dividers";
+import { Prefs } from "./prefs";
 
+/** The layer this page shows; null on the stack page. */
 let _pr: number | null = null;
 let _enabled = false;
 let _payload: StackPayload | null = null;
 let _loading = false;
+// A generation this tab asked for; one the server started is in the payload.
 let _generating = false;
 let _error = "";
 let _onChange: (() => void) | null = null;
@@ -28,8 +39,14 @@ let _navigate: ((path: string) => void) | null = null;
 let _opening: number | null = null;
 // Per layer: the error from the last attempt to open it, shown beside it.
 let _openErrors: Record<number, string> = Object.create(null);
-let _picker: HTMLElement | null = null;
-let _menuOpen = false;
+let _rail: HTMLElement | null = null;
+// The document's key listener outlives any one rail; bound once.
+let _keysBound = false;
+
+const _CACHE_KEY = "scr-stack";
+const _OPEN_PREF = "scr-stack-rail-open";
+// The expanded rail's floor: a `#n` and a few words of summary.
+const _RAIL_MIN = 180;
 
 const _WEIGHTS: Record<StackWeight, { glyph: string; label: string }> = {
   core: { glyph: "●", label: "core" },
@@ -37,24 +54,28 @@ const _WEIGHTS: Record<StackWeight, { glyph: string; label: string }> = {
   mechanical: { glyph: "○", label: "mechanical" },
 };
 
-const _STATUSES: Record<StackLayerStatus, { glyph: string; label: string }> = {
-  reviewed: { glyph: "✓", label: "reviewed" },
-  processing: { glyph: "…", label: "processing" },
-  open: { glyph: "◇", label: "open" },
-  "not-opened": { glyph: "○", label: "not opened" },
+type BeadFill = "solid" | "half" | "ring" | "hollow";
+
+const _STATUSES: Record<StackLayerStatus, { glyph: string; label: string; fill: BeadFill }> = {
+  reviewed: { glyph: "✓", label: "reviewed", fill: "solid" },
+  processing: { glyph: "…", label: "processing", fill: "ring" },
+  open: { glyph: "◇", label: "open, not reviewed", fill: "hollow" },
+  "reviewed-earlier": { glyph: "◐", label: "reviewed at an earlier head", fill: "half" },
+  "not-opened": { glyph: "○", label: "not opened", fill: "hollow" },
 };
 
 interface StackHooks {
-  /** Repaint what shows the stack outside the picker. */
+  /** Repaint what shows the stack outside the rail. */
   onChange: () => void;
-  /** Move this tab to another layer's page. */
+  /** Move this tab to another page of the stack's server. */
   navigate: (path: string) => void;
 }
 
-function init(data: ViewerData, hooks: StackHooks): void {
-  _enabled = data.stack === true;
-  _pr = data.pr.number ?? null;
-  _payload = null;
+/** `pr` is the layer this page shows, or null on the stack page. */
+function init(pr: number | null, hooks: StackHooks): void {
+  _enabled = true;
+  _pr = pr;
+  _payload = _cached();
   _loading = false;
   _generating = false;
   _error = "";
@@ -62,11 +83,10 @@ function init(data: ViewerData, hooks: StackHooks): void {
   _openErrors = Object.create(null);
   _onChange = hooks.onChange;
   _navigate = hooks.navigate;
-  _picker = null;
-  _menuOpen = false;
+  _rail = null;
 }
 
-/** Whether this run is a stack layer, so overview mode shows the section. */
+/** Whether this page belongs to a stack's server. */
 function active(): boolean {
   return _enabled;
 }
@@ -77,7 +97,7 @@ async function load(): Promise<void> {
   _loading = true;
   _changed();
   try {
-    _payload = await _request("GET", "/stack");
+    _adopt(await _request("GET", "/stack"));
     _error = "";
   } catch (e) {
     _error = _message(e);
@@ -92,7 +112,7 @@ async function generate(): Promise<void> {
   _error = "";
   _changed();
   try {
-    _payload = await _request("POST", "/stack");
+    _adopt(await _request("POST", "/stack"));
   } catch (e) {
     _error = _message(e);
   }
@@ -100,10 +120,10 @@ async function generate(): Promise<void> {
   _changed();
 }
 
-/** A tab of this or another layer generated the document; adopt it
+/** A tab of this or another page generated the document; adopt it
  *  rather than pay again. */
 function onEvent(payload: StackPayload): void {
-  _payload = payload;
+  _adopt(payload);
   _changed();
 }
 
@@ -116,12 +136,34 @@ async function openLayer(pr: number): Promise<void> {
   _changed();
   try {
     const payload = await _request<{ pr: number; path: string }>("POST", `/stack/open/${pr}`);
-    if (_navigate === null) throw new Error("Stack.openLayer before Stack.init");
-    _navigate(`${payload.path}/`);
+    _go(`${payload.path}/`);
   } catch (e) {
     _openErrors[pr] = _message(e);
     _opening = null;
     _changed();
+  }
+}
+
+function _go(path: string): void {
+  if (_navigate === null) throw new Error("Stack navigation before Stack.init");
+  _navigate(path);
+}
+
+function _adopt(payload: StackPayload): void {
+  _payload = payload;
+  try {
+    sessionStorage.setItem(_CACHE_KEY, JSON.stringify(payload));
+  } catch (_) {
+    // Storage full or refused: the next page fetches before it draws.
+  }
+}
+
+function _cached(): StackPayload | null {
+  try {
+    const raw = sessionStorage.getItem(_CACHE_KEY);
+    return raw === null ? null : (JSON.parse(raw) as StackPayload);
+  } catch (_) {
+    return null;
   }
 }
 
@@ -136,158 +178,235 @@ function _message(e: unknown): string {
   return String(e instanceof Error ? e.message : e);
 }
 
-// --- The layer picker ------------------------------------------------------
-
-/** Mount the picker in the top bar, after the PR title. */
-function mountPicker(bar: Element): void {
-  _picker = _el("div", "stack-picker");
-  const title = bar.querySelector(".pr-title");
-  bar.insertBefore(_picker, title ? title.nextSibling : bar.firstChild);
-  // The dispatch path, not the target: a click inside repaints the
-  // picker, detaching its target before the click reaches the document.
-  document.addEventListener("click", (ev) => {
-    if (_menuOpen && _picker && !ev.composedPath().includes(_picker)) _setMenu(false);
-  });
-  document.addEventListener("keydown", (ev) => {
-    if (_menuOpen && ev.key === "Escape") _setMenu(false);
-  });
-  _renderPicker();
+function _isGenerating(): boolean {
+  return _generating || _payload?.generating === true;
 }
 
-function _setMenu(open: boolean): void {
-  _menuOpen = open;
-  _renderPicker();
+function _entry(pr: number): StackDocumentLayer | null {
+  return _payload?.document?.layers.find((l) => l.number === pr) ?? null;
 }
 
-function _renderPicker(): void {
-  if (_picker === null) return;
-  _picker.replaceChildren();
-  const toggle = _el("button", "stack-picker-toggle", `${_position()} ▾`);
-  toggle.setAttribute("aria-haspopup", "listbox");
-  toggle.setAttribute("aria-expanded", String(_menuOpen));
-  toggle.title = "Move to another layer of the stack";
-  toggle.addEventListener("click", () => _setMenu(!_menuOpen));
-  _picker.appendChild(toggle);
-  if (!_menuOpen) return;
-  const menu = _el("div", "stack-picker-menu");
+// --- The rail --------------------------------------------------------------
+
+/** Mount the rail as the layout's first cell, with the divider that
+ *  sets its expanded width. */
+function mountRail(layout: Element): void {
+  const rail = _el("aside", "stack-rail");
+  rail.setAttribute("aria-label", "Stack");
+  _rail = rail;
+  layout.prepend(rail);
+  const divider = LayoutDividers.create({
+    className: "layout-divider-rail",
+    label: "Resize the stack rail",
+    prefKey: "scr-stack-rail-width",
+    bounds: () => ({ min: _RAIL_MIN, max: window.innerWidth * 0.4 }),
+    measure: () => rail.getBoundingClientRect().width,
+    apply: (w) => { rail.style.flexBasis = w === null ? "" : `${Math.round(w)}px`; },
+  });
+  rail.insertAdjacentElement("afterend", divider);
+  if (!_keysBound) {
+    _keysBound = true;
+    document.addEventListener("keydown", _onKeydown);
+  }
+  _renderRail();
+}
+
+function _onKeydown(ev: KeyboardEvent): void {
+  const tag = ((ev.target as HTMLElement | null)?.tagName || "").toLowerCase();
+  if (tag === "input" || tag === "textarea" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (ev.key === "s") {
+    _setRailOpen(!_railOpen());
+    ev.preventDefault();
+  }
+}
+
+function _railOpen(): boolean {
+  return Prefs.get(_OPEN_PREF) === true;
+}
+
+function _setRailOpen(open: boolean): void {
+  Prefs.set(_OPEN_PREF, open);
+  _renderRail();
+}
+
+function _renderRail(): void {
+  if (_rail === null) return;
+  const open = _railOpen();
+  _rail.classList.toggle("open", open);
+  _rail.replaceChildren();
+  const head = _el("div", "stack-rail-head");
+  head.appendChild(_homeButton(open));
+  const toggle = _el("button", "stack-rail-toggle", open ? "‹" : "›");
+  toggle.title = open ? "Collapse the stack rail (s)" : "Expand the stack rail (s)";
+  toggle.setAttribute("aria-label", toggle.title);
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.addEventListener("click", () => _setRailOpen(!open));
+  head.appendChild(toggle);
+  _rail.appendChild(head);
   if (_payload === null) {
-    menu.appendChild(_el("p", "stack-picker-note", _loading ? "Reading the stack from GitHub…" : _error || "No stack yet."));
-    _picker.appendChild(menu);
+    if (open) _rail.appendChild(_el("p", "stack-rail-note", _loading ? "Reading the stack…" : _error || "No stack yet."));
     return;
   }
-  menu.appendChild(_el("div", "stack-picker-head", `Stack #${_payload.number} · bottom to top`));
-  const list = _el("ol", "stack-picker-list");
-  list.setAttribute("role", "listbox");
-  _payload.layers.forEach((layer, i) => list.appendChild(_pickerItem(layer, i + 1)));
-  menu.appendChild(list);
-  _picker.appendChild(menu);
+  const chain = _el("ol", "stack-rail-chain");
+  for (const [i, layer] of _payload.layers.entries()) chain.appendChild(_railItem(layer, i + 1, open));
+  _rail.appendChild(chain);
 }
 
-function _pickerItem(layer: StackLayer, position: number): HTMLElement {
+/** The stack icon: the way to the stack page, carrying the guide's state. */
+function _homeButton(open: boolean): HTMLElement {
+  const here = _pr === null;
+  const btn = _el("button", `stack-rail-home${here ? " stack-rail-current" : ""}`);
+  const state = _guideState();
+  const label = _payload === null ? "Stack" : `Stack #${_payload.number}`;
+  btn.title = `${label} — the stack's own page${state.note ? `\n${state.note}` : ""}`;
+  btn.setAttribute("aria-label", btn.title);
+  if (here) btn.setAttribute("aria-current", "page");
+  btn.addEventListener("click", () => { if (!here) _go("/"); });
+  const icon = _el("span", `stack-rail-icon${state.busy ? " stack-bead-ring" : ""}`);
+  icon.innerHTML =
+    '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor"'
+    + ' stroke-width="1.4" stroke-linejoin="round"><path d="M8 2 14 5 8 8 2 5Z"/>'
+    + '<path d="M2 8l6 3 6-3"/><path d="M2 11l6 3 6-3"/></svg>';
+  btn.appendChild(icon);
+  if (state.mark) btn.appendChild(_el("span", "stack-rail-mark", state.mark));
+  if (open) btn.appendChild(_el("span", "stack-rail-label", label));
+  return btn;
+}
+
+/** What the stack icon says about the guide: a moving ring while it is
+ *  written, a mark and a sentence when it needs attention. */
+function _guideState(): { busy: boolean; mark: string; note: string } {
+  if (_isGenerating()) return { busy: true, mark: "", note: "Writing the stack guide…" };
+  const failed = _error || _payload?.error;
+  if (failed) return { busy: false, mark: "!", note: `The stack guide failed: ${failed}` };
+  if (_payload === null) return { busy: false, mark: "", note: "" };
+  if (_payload.document === null) {
+    return _payload.can_generate
+      ? { busy: false, mark: "!", note: "No stack guide yet." }
+      : { busy: false, mark: "", note: "" };
+  }
+  if (_payload.stale) return { busy: false, mark: "!", note: "The stack has moved since its guide was written." };
+  return { busy: false, mark: "", note: "" };
+}
+
+function _railItem(layer: StackLayer, position: number, open: boolean): HTMLElement {
   const current = layer.number === _pr;
-  const li = _el("li", `stack-picker-item${current ? " stack-picker-current" : ""}`);
-  li.setAttribute("role", "option");
-  li.setAttribute("aria-selected", String(current));
-  const btn = _el("button", "stack-picker-pick");
-  btn.title = current ? "This PR" : `Review #${layer.number}`;
-  btn.addEventListener("click", () => {
-    if (current) _setMenu(false);
-    else void openLayer(layer.number);
-  });
-  const head = _el("div", "stack-picker-line");
-  head.appendChild(_el("span", "stack-picker-pos", String(position)));
-  head.appendChild(_el("span", "stack-layer-number", `#${layer.number}`));
-  head.appendChild(_el("span", "stack-picker-title", layer.title));
-  if (layer.state !== "open") head.appendChild(_el("span", "stack-layer-state", layer.state));
-  head.appendChild(current ? _el("span", "stack-layer-here", "▶ this PR") : _statusBadge(layer));
-  btn.appendChild(head);
-  if (layer.summary) btn.appendChild(_el("div", "stack-picker-summary", layer.summary));
-  if (_opening === layer.number) btn.appendChild(_el("div", "stack-picker-summary", `Opening #${layer.number}…`));
+  const li = _el("li", `stack-rail-item${current ? " stack-rail-current" : ""}`);
+  const btn = _el("button", "stack-rail-pick");
+  btn.title = _layerTooltip(layer, position);
+  btn.setAttribute("aria-label", btn.title);
+  if (current) btn.setAttribute("aria-current", "page");
+  btn.addEventListener("click", () => void openLayer(layer.number));
+  btn.appendChild(_el("span", "stack-rail-pointer", current ? "▶" : ""));
+  btn.appendChild(_bead(layer));
+  if (open) {
+    btn.appendChild(_el("span", "stack-layer-number", `#${layer.number}`));
+    btn.appendChild(_el("span", "stack-rail-summary", layer.summary || layer.title));
+  }
   li.appendChild(btn);
   const err = _openErrors[layer.number];
-  if (err) li.appendChild(_el("p", "explainer-status explainer-error", err));
+  if (err && open) li.appendChild(_el("p", "explainer-status explainer-error", err));
+  else if (err) btn.title += `\n${err}`;
   return li;
 }
 
-function _statusBadge(layer: StackLayer): HTMLElement {
-  const s = _STATUSES[layer.status];
-  return _el("span", `stack-status stack-status-${layer.status}`, `${s.glyph} ${s.label}`);
+/** A layer's bead. Fill: how far it has been reviewed. Square: merged or
+ *  closed. Size: its review weight, once a guide gives one. */
+function _bead(layer: StackLayer): HTMLElement {
+  const fill = _opening === layer.number ? "ring" : _STATUSES[layer.status].fill;
+  const weight = _entry(layer.number)?.weight ?? "none";
+  const shape = layer.state === "open" ? "round" : "square";
+  const bead = _el("span", `stack-bead stack-bead-${fill} stack-bead-${shape} stack-bead-w-${weight}`);
+  bead.setAttribute("aria-hidden", "true");
+  return bead;
 }
 
-/** "Layer 6 of 18", or "Stack" before the stack has been read. */
-function _position(): string {
+/** Everything a bead encodes, in words. */
+function _layerTooltip(layer: StackLayer, position: number): string {
+  const lines = [`${position}. #${layer.number} ${layer.title}`];
+  const status = _opening === layer.number ? "opening…" : _STATUSES[layer.status].label;
+  const bits = [layer.number === _pr ? `this PR, ${status}` : status];
+  if (layer.state !== "open") bits.push(layer.state);
+  const entry = _entry(layer.number);
+  if (entry?.weight) bits.push(`${_WEIGHTS[entry.weight].label} weight`);
+  lines.push(bits.join(" · "));
+  if (layer.summary) lines.push(layer.summary);
+  return lines.join("\n");
+}
+
+// --- The stack page --------------------------------------------------------
+
+/** The stack page's title: its number and repository. */
+function title(): string {
   if (_payload === null) return "Stack";
-  const at = _payload.layers.findIndex((l) => l.number === _pr);
-  return at < 0 ? `Stack #${_payload.number}` : `Layer ${at + 1} of ${_payload.layers.length}`;
+  return `Stack #${_payload.number}`;
 }
 
-// --- The stack guide -------------------------------------------------------
+/** The stack page's subtitle. */
+function subtitle(): string {
+  if (_payload === null) return "";
+  const n = _payload.layers.length;
+  return `${_payload.repo} · ${n} layer${n === 1 ? "" : "s"}`;
+}
 
-/** The section placed above the explainer's document. */
-function renderSection(): HTMLElement {
-  const section = _el("section", "explainer-section stack-guide");
-  section.id = SECTION_ANCHOR;
-  section.appendChild(_el("h2", "explainer-section-title", _title()));
+/** The stack's document: what it builds, each layer's part, and the
+ *  files more than one layer touches. Before a document exists, the
+ *  layers by title. */
+function renderPage(): HTMLElement {
+  const page = _el("article", "explainer stack-guide");
+  page.appendChild(_el("h1", "stack-page-title", title()));
   if (_payload === null) {
-    if (_loading) section.appendChild(_el("p", "explainer-status", "Reading the stack from GitHub…"));
+    if (_loading) page.appendChild(_el("p", "explainer-status", "Reading the stack from GitHub…"));
     if (_error) {
-      section.appendChild(_el("p", "explainer-status explainer-error", _error));
-      section.appendChild(_button("Try again", () => void load()));
+      page.appendChild(_el("p", "explainer-status explainer-error", _error));
+      page.appendChild(_button("Try again", () => void load()));
     }
-    return section;
+    return page;
   }
   const doc = _payload.document;
-  if (_error) {
-    section.appendChild(_el("p", "explainer-status explainer-error", _error));
-    if (_payload.can_generate) section.appendChild(_button("Retry", () => void generate()));
-  }
-  if (_generating) {
-    section.appendChild(
-      _el("p", "explainer-status", `Writing the stack guide over ${_payload.layers.length} layers…`),
-    );
+  const failed = _error || _payload.error;
+  if (_isGenerating()) {
+    page.appendChild(_el("p", "explainer-status", `Writing the stack guide over ${_payload.layers.length} layers…`));
+  } else if (failed) {
+    page.appendChild(_el("p", "explainer-status explainer-error", failed));
+    if (_payload.can_generate) page.appendChild(_button("Retry", () => void generate()));
   } else if (doc === null) {
-    section.appendChild(
+    page.appendChild(
       _el(
         "p",
         "explainer-status",
-        "No stack guide yet. One model call over every layer's description and hunk headers"
-          + " says what the stack builds and which layers carry it.",
+        _payload.can_generate
+          ? "No stack guide yet."
+          : "No stack guide: this server has no LLM backend (--no-augment).",
       ),
     );
-    if (_payload.can_generate) section.appendChild(_button("Generate stack guide", () => void generate()));
+    if (_payload.can_generate) page.appendChild(_button("Generate stack guide", () => void generate()));
   } else if (_payload.stale) {
-    section.appendChild(
+    page.appendChild(
       _el(
         "p",
         "explainer-status stack-stale",
         "⚠ Stale: the stack has moved since this guide was written (a push, or a layer added or merged).",
       ),
     );
-    if (_payload.can_generate) section.appendChild(_button("Regenerate", () => void generate()));
+    if (_payload.can_generate) page.appendChild(_button("Regenerate", () => void generate()));
   }
   if (doc !== null) {
-    section.appendChild(_markdown(doc.arc));
-    section.appendChild(_renderLayers(doc, _payload));
-    if (doc.revisions.length > 0) section.appendChild(_renderRevisions(doc));
+    page.appendChild(_markdown(doc.arc));
+    page.appendChild(_el("h2", "explainer-section-title", "Layers"));
+    page.appendChild(_renderLayers(doc, _payload));
+    if (doc.revisions.length > 0) page.appendChild(_renderRevisions(doc));
     if (doc.dropped.length > 0) {
       const n = doc.dropped.length;
       const p = _el("p", "explainer-status", `${n} item${n === 1 ? "" : "s"} the model named addressed nothing in the stack and were dropped.`);
       p.title = doc.dropped.join("\n");
-      section.appendChild(p);
+      page.appendChild(p);
     }
   } else {
-    section.appendChild(_renderBareLayers(_payload));
+    page.appendChild(_el("h2", "explainer-section-title", "Layers"));
+    page.appendChild(_renderBareLayers(_payload));
   }
-  return section;
-}
-
-const SECTION_ANCHOR = "stack-guide";
-
-function _title(): string {
-  if (_payload === null) return "Stack";
-  const at = _payload.layers.findIndex((l) => l.number === _pr);
-  const where = at < 0 ? "" : ` · this PR is layer ${at + 1} of ${_payload.layers.length}`;
-  return `Stack #${_payload.number}${where}`;
+  return page;
 }
 
 function _renderLayers(doc: StackDocument, payload: StackPayload): HTMLElement {
@@ -296,12 +415,7 @@ function _renderLayers(doc: StackDocument, payload: StackPayload): HTMLElement {
   for (const entry of doc.layers) {
     const layer = now.get(entry.number);
     const li = layer ? _layerRow(layer) : _goneRow(entry);
-    if (entry.weight) {
-      const w = _WEIGHTS[entry.weight];
-      const badge = _el("span", `stack-weight stack-weight-${entry.weight}`, `${w.glyph} ${w.label}`);
-      if (entry.weight_reason) badge.title = entry.weight_reason;
-      li.querySelector(".stack-layer-head")?.appendChild(badge);
-    }
+    if (entry.weight) li.querySelector(".stack-layer-head")?.appendChild(_weightBadge(entry));
     if (entry.contribution) li.appendChild(_markdown(entry.contribution, "stack-layer-body"));
     else li.appendChild(_el("p", "explainer-status", "No entry from the model for this layer."));
     if (entry.builds_on.length > 0) {
@@ -310,6 +424,13 @@ function _renderLayers(doc: StackDocument, payload: StackPayload): HTMLElement {
     list.appendChild(li);
   }
   return list;
+}
+
+function _weightBadge(entry: StackDocumentLayer): HTMLElement {
+  const w = _WEIGHTS[entry.weight as StackWeight];
+  const badge = _el("span", `stack-weight stack-weight-${entry.weight}`, `${w.glyph} ${w.label}`);
+  if (entry.weight_reason) badge.title = entry.weight_reason;
+  return badge;
 }
 
 /** The layers before any document exists: still the way between them. */
@@ -322,25 +443,28 @@ function _renderBareLayers(payload: StackPayload): HTMLElement {
 function _layerRow(layer: StackLayer): HTMLElement {
   const li = _el("li", "stack-layer");
   const head = _el("div", "stack-layer-head");
-  if (layer.number === _pr) {
-    li.classList.add("stack-layer-current");
-    head.appendChild(_el("span", "stack-layer-number", `#${layer.number}`));
-    head.appendChild(_el("span", "stack-layer-title", layer.title));
-    head.appendChild(_el("span", "stack-layer-here", "▶ this PR"));
-  } else {
-    const link = _el("button", "stack-layer-open", `#${layer.number}`);
-    link.title = `Review #${layer.number}`;
-    link.addEventListener("click", () => void openLayer(layer.number));
-    head.appendChild(link);
-    head.appendChild(_el("span", "stack-layer-title", layer.title));
-    head.appendChild(_statusBadge(layer));
-  }
+  head.appendChild(_layerLink(layer.number));
+  head.appendChild(_el("span", "stack-layer-title", layer.title));
+  head.appendChild(_statusBadge(layer));
   if (layer.state !== "open") head.appendChild(_el("span", "stack-layer-state", layer.state));
   li.appendChild(head);
   if (_opening === layer.number) li.appendChild(_el("p", "explainer-status", `Opening #${layer.number}…`));
   const err = _openErrors[layer.number];
   if (err) li.appendChild(_el("p", "explainer-status explainer-error", err));
   return li;
+}
+
+/** `#n`, as the way to that layer's review. */
+function _layerLink(pr: number): HTMLElement {
+  const link = _el("button", "stack-layer-open", `#${pr}`);
+  link.title = `Review #${pr}`;
+  link.addEventListener("click", () => void openLayer(pr));
+  return link;
+}
+
+function _statusBadge(layer: StackLayer): HTMLElement {
+  const s = _STATUSES[layer.status];
+  return _el("span", `stack-status stack-status-${layer.status}`, `${s.glyph} ${s.label}`);
 }
 
 /** A layer the document names that the stack no longer holds. */
@@ -356,7 +480,7 @@ function _goneRow(entry: StackDocumentLayer): HTMLElement {
 
 function _renderRevisions(doc: StackDocument): HTMLElement {
   const wrap = _el("div", "stack-revisions");
-  wrap.appendChild(_el("h3", "explainer-subsection-title", "Files more than one layer touches"));
+  wrap.appendChild(_el("h2", "explainer-section-title", "Files more than one layer touches"));
   const list = _el("ul", "stack-revision-list");
   for (const r of doc.revisions) {
     const li = _el("li", "stack-revision");
@@ -373,6 +497,85 @@ function _renderRevisions(doc: StackDocument): HTMLElement {
   return wrap;
 }
 
+// --- A layer's slice -------------------------------------------------------
+
+const SECTION_ANCHOR = "stack-slice";
+
+/** This layer's part of the stack document, for the top of its
+ *  overview: what it contributes, how closely to read it, what it builds
+ *  on, and which of its files other layers also change. Null on the
+ *  stack page, and until the document has an entry for this layer. */
+function renderSlice(): HTMLElement | null {
+  if (_pr === null || _payload === null) return null;
+  const entry = _entry(_pr);
+  const doc = _payload.document;
+  if (entry === null || doc === null || entry.contribution === null) return null;
+  const at = _payload.layers.findIndex((l) => l.number === _pr);
+  const section = _el("section", "explainer-section stack-slice");
+  section.id = SECTION_ANCHOR;
+  const where = at < 0 ? "" : ` · layer ${at + 1} of ${_payload.layers.length}`;
+  section.appendChild(_el("h2", "explainer-section-title", `In stack #${_payload.number}${where}`));
+  if (_payload.stale) {
+    section.appendChild(_el("p", "explainer-status stack-stale", "⚠ The stack has moved since this was written."));
+  }
+  const head = _el("div", "stack-layer-head");
+  if (entry.weight) {
+    head.appendChild(_weightBadge(entry));
+    if (entry.weight_reason) head.appendChild(_el("span", "stack-slice-reason", entry.weight_reason));
+  }
+  section.appendChild(head);
+  section.appendChild(_markdown(entry.contribution));
+  if (entry.builds_on.length > 0) {
+    const p = _el("p", "stack-builds-on", "Builds on ");
+    entry.builds_on.forEach((n, i) => {
+      if (i > 0) p.appendChild(document.createTextNode(", "));
+      p.appendChild(_layerLink(n));
+    });
+    section.appendChild(p);
+  }
+  const shared = doc.revisions.filter((r) => r.layers.includes(_pr as number));
+  if (shared.length > 0) {
+    section.appendChild(_el("h3", "explainer-subsection-title", "Files other layers also change"));
+    const list = _el("ul", "stack-revision-list");
+    for (const r of shared) list.appendChild(_sliceRevision(r, _pr));
+    section.appendChild(list);
+  }
+  return section;
+}
+
+/** A shared file from this layer's side: who changed it below, and what
+ *  the layers above do to this layer's change. */
+function _sliceRevision(r: StackDocumentRevision, pr: number): HTMLElement {
+  const li = _el("li", "stack-revision");
+  const head = _el("div", "stack-layer-head");
+  head.appendChild(_el("span", "stack-revision-path", r.path));
+  li.appendChild(head);
+  const at = r.layers.indexOf(pr);
+  const earlier = r.layers.slice(0, at);
+  const later = r.layers.slice(at + 1);
+  const line = _el("p", "stack-slice-relation");
+  const verb = r.relation === "replaces" ? "replace" : r.relation === "extends" ? "extend" : "also change";
+  const add = (text: string, layers: number[]): void => {
+    line.appendChild(document.createTextNode(text));
+    layers.forEach((n, i) => {
+      if (i > 0) line.appendChild(document.createTextNode(", "));
+      line.appendChild(_layerLink(n));
+    });
+  };
+  if (later.length > 0) {
+    add("Later: ", later);
+    line.appendChild(document.createTextNode(later.length === 1 ? ` ${verb}s this.` : ` ${verb} this.`));
+  }
+  if (earlier.length > 0) {
+    if (later.length > 0) line.appendChild(document.createTextNode(" "));
+    add("Earlier: changed by ", earlier);
+    line.appendChild(document.createTextNode("."));
+  }
+  li.appendChild(line);
+  if (r.note) li.appendChild(_markdown(r.note, "stack-layer-body"));
+  return li;
+}
+
 function _markdown(text: string, className = "explainer-body"): HTMLElement {
   const div = _el("div", className);
   renderMarkdown(div, text);
@@ -385,18 +588,13 @@ function _button(label: string, onClick: () => void): HTMLElement {
   return btn;
 }
 
-/** Scroll the section into view — the sidebar's Stack entry. */
+/** Scroll the slice into view — the sidebar's entry for it. */
 function reveal(): void {
   document.getElementById(SECTION_ANCHOR)?.scrollIntoView({ block: "start" });
 }
 
-/** The sidebar entry's label. */
-function label(): string {
-  return _payload === null ? "Stack" : `Stack #${_payload.number}`;
-}
-
 function _changed(): void {
-  _renderPicker();
+  _renderRail();
   _onChange?.();
 }
 
@@ -414,8 +612,10 @@ export const Stack = {
   generate,
   onEvent,
   openLayer,
-  mountPicker,
-  renderSection,
+  mountRail,
+  title,
+  subtitle,
+  renderPage,
+  renderSlice,
   reveal,
-  label,
 };

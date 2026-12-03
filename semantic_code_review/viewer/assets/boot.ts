@@ -22,6 +22,7 @@ import { SendBar } from "./send_bar";
 import { Sidebar } from "./sidebar";
 import { Sse } from "./sse";
 import { Stack } from "./stack";
+import { StackPage } from "./stack_page";
 import { ViewState } from "./view_state";
 
 // Keep an unused import to ensure annotations.ts's window-attach side
@@ -114,21 +115,22 @@ async function boot(): Promise<void> {
     // after the first paint would show the diff and then take it away.
     await Explainer.load();
   }
-  // A stack layer (ADR 0010): the layer picker in the top bar, and the
-  // stack guide in overview mode. Loaded now, not awaited: it asks
-  // GitHub, and the diff does not wait on it.
+  // A stack layer (ADR 0010): the stack rail down the left, and this
+  // layer's slice of the stack document in overview mode. Loaded now,
+  // not awaited: it asks GitHub, and the diff does not wait on it.
   if (DATA.stack) {
-    // The picker repaints itself; the page only shows the stack in
+    if (DATA.pr.number == null) throw new Error("/data.json of a stack layer carries no pr.number");
+    // The rail repaints itself; the page only shows the stack in
     // overview mode, so only that mode repaints for it.
-    Stack.init(DATA, {
+    Stack.init(DATA.pr.number, {
       onChange: () => {
         if (Render.mode() === "overview") Render.render();
       },
       navigate: (path) => window.location.assign(path),
     });
-    const bar = document.querySelector(".pr-bar");
-    if (!bar) throw new Error(".pr-bar missing from the viewer shell");
-    Stack.mountPicker(bar);
+    const layout = document.querySelector(".layout");
+    if (!layout) throw new Error(".layout missing from the viewer shell");
+    Stack.mountRail(layout);
     void Stack.load();
   }
   Render.init(DATA);       // wires hash + keyboard + initial paint
@@ -157,13 +159,18 @@ function showBootError(e: unknown): void {
   app.appendChild(msg);
 }
 
-fetch(`${SESSION_ENDPOINT}/data.json`, { cache: "no-store" })
-  .then((r) => {
-    if (!r.ok) throw new Error(`GET /data.json -> ${r.status}`);
-    return r.json() as Promise<ViewerData>;
-  })
-  .then(bootAfterFetch)
-  .catch(showBootError);
+// `stack.html` names itself; every other shell is a review's.
+if (document.querySelector('meta[name="scr-page"]')?.getAttribute("content") === "stack") {
+  StackPage.boot().catch(showBootError);
+} else {
+  fetch(`${SESSION_ENDPOINT}/data.json`, { cache: "no-store" })
+    .then((r) => {
+      if (!r.ok) throw new Error(`GET /data.json -> ${r.status}`);
+      return r.json() as Promise<ViewerData>;
+    })
+    .then(bootAfterFetch)
+    .catch(showBootError);
+}
 
 function installPrHeader(data: ViewerData): void {
   const pr = data.pr || {} as PRBlock;
@@ -266,7 +273,7 @@ function installSessionEvents(): void {
     explainer: (payload) => Explainer.onEvent(payload),
     // A stack guide generated from this or any other layer's tab.
     stack: (payload) => Stack.onEvent(payload),
-    // A layer finished augmenting: the picker's statuses moved.
+    // A layer's review or the guide's generation moved: the rail's too.
     stackStatus: () => void Stack.load(),
     // Console stream (Slice 2): the worker fans deltas/tool-activity
     // out here; Console filters by its own console_id and ignores the

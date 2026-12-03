@@ -1,13 +1,10 @@
-// A stack layer's viewer (ADR 0010): the layer picker in the top bar,
-// the stack guide in overview mode, staleness, and moving to another
-// layer on the same server.
+// A stack's pages (ADR 0010): the rail every page carries, the stack
+// page's document, a layer's own slice of it, and moving between pages
+// of the one server.
 
 import { describe, test, expect, beforeEach, vi } from "vitest";
+import { Prefs } from "../../semantic_code_review/viewer/assets/prefs";
 import { Stack } from "../../semantic_code_review/viewer/assets/stack";
-
-function data(number: number | null = 2): ViewerData {
-  return { pr: { number } as PRBlock, stack: true } as ViewerData;
-}
 
 function layer(number: number, title: string, state: string, status: StackLayerStatus, summary: string | null): StackLayer {
   return { number, title, state, url: "", summary, status, path: `/pr/${number}` };
@@ -16,10 +13,12 @@ function layer(number: number, title: string, state: string, status: StackLayerS
 function payload(overrides: Partial<StackPayload> = {}): StackPayload {
   return {
     number: 9,
+    repo: "o/r",
     layers: [
       layer(1, "schema", "merged", "reviewed", "Defines the case schema"),
       layer(2, "loader", "open", "processing", "Loads cases from disk"),
       layer(3, "judge", "open", "not-opened", null),
+      layer(4, "cli", "open", "reviewed-earlier", "Wraps it in a command"),
     ],
     document: {
       stack_number: 9,
@@ -28,12 +27,18 @@ function payload(overrides: Partial<StackPayload> = {}): StackPayload {
         { number: 1, title: "schema", state: "merged", summary: "Defines the case schema", contribution: "The schema.", builds_on: [], weight: "core", weight_reason: "everything reads it" },
         { number: 2, title: "loader", state: "open", summary: "Loads cases from disk", contribution: "Loads it.", builds_on: [1], weight: "mechanical", weight_reason: "plumbing" },
         { number: 3, title: "judge", state: "open", summary: null, contribution: null, builds_on: [], weight: null, weight_reason: null },
+        { number: 4, title: "cli", state: "open", summary: "Wraps it in a command", contribution: "The CLI.", builds_on: [2], weight: "supporting", weight_reason: "thin" },
       ],
-      revisions: [{ path: "a.py", layers: [1, 3], relation: "replaces", note: "rewritten" }],
+      revisions: [
+        { path: "a.py", layers: [1, 2, 4], relation: "replaces", note: "rewritten" },
+        { path: "b.py", layers: [1, 3], relation: "extends", note: null },
+      ],
       dropped: ["layer entry for #42"],
     },
     stale: false,
     can_generate: true,
+    generating: false,
+    error: null,
     ...overrides,
   };
 }
@@ -42,147 +47,261 @@ function respond(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
+/** Answer `GET /stack` (and `/prefs`) with `body`; record every call. */
+function serve(body: StackPayload, post?: (url: string) => Response): string[] {
+  const calls: string[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation((async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    if (url === "/prefs") return respond({});
+    calls.push(`${method} ${url}`);
+    return method === "POST" && post ? post(url) : respond(body);
+  }) as typeof fetch);
+  return calls;
+}
+
 let changes = 0;
 let navigated: string[] = [];
 
-beforeEach(() => {
+async function start(pr: number | null): Promise<void> {
+  Stack.init(pr, { onChange: () => { changes += 1; }, navigate: (path) => navigated.push(path) });
+  Stack.mountRail(document.querySelector(".layout")!);
+  await Stack.load();
+}
+
+beforeEach(async () => {
+  vi.restoreAllMocks();
   changes = 0;
   navigated = [];
-  document.body.innerHTML = '<header class="pr-bar"><div class="pr-title"></div></header>';
-  Stack.init(data(), { onChange: () => { changes += 1; }, navigate: (path) => navigated.push(path) });
+  sessionStorage.clear();
+  document.body.innerHTML = '<div class="layout"><aside id="group-sidebar"></aside><main id="app"></main></div>';
+  serve(payload());
+  await Prefs.load("");
 });
 
-function picker(): HTMLElement {
-  return document.querySelector(".stack-picker") as HTMLElement;
+function rail(): HTMLElement {
+  return document.querySelector(".stack-rail") as HTMLElement;
 }
 
-function openMenu(): void {
-  (picker().querySelector(".stack-picker-toggle") as HTMLButtonElement).click();
+function beads(): string[] {
+  return [...rail().querySelectorAll(".stack-bead")].map((b) => b.className.replace("stack-bead ", ""));
 }
 
-describe("the stack guide", () => {
-  test("titles the section with this PR's place", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((async () => respond(payload())) as typeof fetch);
-    await Stack.load();
-    const section = Stack.renderSection();
-    expect(section.querySelector("h2")?.textContent).toBe("Stack #9 · this PR is layer 2 of 3");
-    expect(section.querySelector(".explainer-body strong")?.textContent).toBe("judge");
+describe("the rail", () => {
+  test("is the layout's first cell, with its divider, closed by default", async () => {
+    await start(2);
+    const layout = document.querySelector(".layout")!;
+    expect(layout.firstElementChild).toBe(rail());
+    expect(rail().nextElementSibling?.classList.contains("layout-divider-rail")).toBe(true);
+    expect(rail().classList.contains("open")).toBe(false);
+    expect(rail().querySelector(".stack-rail-summary")).toBeNull();
+  });
+
+  test("a bead's fill is the review status, its shape the PR's state, its size the weight", async () => {
+    await start(2);
+    expect(beads()).toEqual([
+      "stack-bead-solid stack-bead-square stack-bead-w-core",
+      "stack-bead-ring stack-bead-round stack-bead-w-mechanical",
+      "stack-bead-hollow stack-bead-round stack-bead-w-none",
+      "stack-bead-half stack-bead-round stack-bead-w-supporting",
+    ]);
+  });
+
+  test("every bead says in words what it encodes", async () => {
+    await start(2);
+    const titles = [...rail().querySelectorAll<HTMLElement>(".stack-rail-pick")].map((b) => b.title);
+    expect(titles[0]).toBe("1. #1 schema\nreviewed · merged · core weight\nDefines the case schema");
+    expect(titles[1]).toBe("2. #2 loader\nthis PR, processing · mechanical weight\nLoads cases from disk");
+    expect(titles[2]).toBe("3. #3 judge\nnot opened");
+    expect(titles[3]).toContain("reviewed at an earlier head");
+    expect(rail().querySelectorAll(".stack-rail-pick")[1].getAttribute("aria-label")).toBe(titles[1]);
+  });
+
+  test("marks the current layer with a pointer, and the stack icon on the stack page", async () => {
+    await start(2);
+    const items = [...rail().querySelectorAll(".stack-rail-item")];
+    expect(items.map((li) => li.querySelector(".stack-rail-pointer")?.textContent)).toEqual(["", "▶", "", ""]);
+    expect(items[1].querySelector(".stack-rail-pick")?.getAttribute("aria-current")).toBe("page");
+    expect(rail().querySelector(".stack-rail-home")?.getAttribute("aria-current")).toBeNull();
+    document.querySelector(".stack-rail")?.remove();
+    await start(null);
+    expect(rail().querySelector(".stack-rail-home")?.getAttribute("aria-current")).toBe("page");
+    expect(rail().querySelector('.stack-rail-pick[aria-current="page"]')).toBeNull();
+  });
+
+  test("expanded, each row is the PR number and its one line, the title before a guide", async () => {
+    await start(2);
+    (rail().querySelector(".stack-rail-toggle") as HTMLButtonElement).click();
+    expect(rail().classList.contains("open")).toBe(true);
+    expect(Prefs.get("scr-stack-rail-open")).toBe(true);
+    const rows = [...rail().querySelectorAll(".stack-rail-pick")].map(
+      (b) => `${b.querySelector(".stack-layer-number")?.textContent} ${b.querySelector(".stack-rail-summary")?.textContent}`,
+    );
+    expect(rows).toEqual(["#1 Defines the case schema", "#2 Loads cases from disk", "#3 judge", "#4 Wraps it in a command"]);
+    expect(rail().querySelector(".stack-rail-label")?.textContent).toBe("Stack #9");
+  });
+
+  test("the s key toggles it, but not from a text field", async () => {
+    await start(2);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "s", bubbles: true }));
+    expect(rail().classList.contains("open")).toBe(true);
+    const input = document.createElement("textarea");
+    document.body.appendChild(input);
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "s", bubbles: true }));
+    expect(rail().classList.contains("open")).toBe(true);
+  });
+
+  test("a bead opens its layer on the server and moves the tab; the icon goes to the stack page", async () => {
+    const calls = serve(payload(), () => respond({ pr: 3, path: "/pr/3" }));
+    await start(2);
+    rail().querySelectorAll<HTMLButtonElement>(".stack-rail-pick")[2].click();
+    await vi.waitFor(() => expect(navigated).toEqual(["/pr/3/"]));
+    expect(calls).toEqual(["GET /stack", "POST /stack/open/3"]);
+    (rail().querySelector(".stack-rail-home") as HTMLButtonElement).click();
+    expect(navigated).toEqual(["/pr/3/", "/"]);
+  });
+
+  test("the current layer's bead opens nothing", async () => {
+    const calls = serve(payload());
+    await start(2);
+    rail().querySelectorAll<HTMLButtonElement>(".stack-rail-pick")[1].click();
+    expect(calls).toEqual(["GET /stack"]);
+    expect(navigated).toEqual([]);
+  });
+
+  test("a failed open stays put and says why on the bead", async () => {
+    serve(payload(), () => respond({ error: "could not fetch #3" }, 502));
+    await start(2);
+    await Stack.openLayer(3);
+    expect(navigated).toEqual([]);
+    expect(rail().querySelectorAll<HTMLElement>(".stack-rail-pick")[2].title).toContain("could not fetch #3");
+  });
+
+  test("the next page draws from the stack this one read, before it asks", async () => {
+    await start(2);
+    document.querySelector(".stack-rail")?.remove();
+    vi.spyOn(globalThis, "fetch").mockImplementation((() => new Promise(() => {})) as typeof fetch);
+    Stack.init(3, { onChange: () => {}, navigate: () => {} });
+    Stack.mountRail(document.querySelector(".layout")!);
+    expect(rail().querySelectorAll(".stack-bead")).toHaveLength(4);
+    expect(rail().querySelector('[aria-current="page"]')?.getAttribute("title")).toContain("#3 judge");
+  });
+
+  test.each([
+    [{ generating: true }, true, "", "Writing the stack guide…"],
+    [{ error: "backend down" }, false, "!", "The stack guide failed: backend down"],
+    [{ document: null }, false, "!", "No stack guide yet."],
+    [{ document: null, can_generate: false }, false, "", ""],
+    [{ stale: true }, false, "!", "The stack has moved since its guide was written."],
+    [{}, false, "", ""],
+  ] as [Partial<StackPayload>, boolean, string, string][])("the stack icon carries the guide's state %#", async (over, busy, mark, note) => {
+    serve(payload(over));
+    await start(2);
+    const home = rail().querySelector(".stack-rail-home") as HTMLElement;
+    expect(home.querySelector(".stack-rail-icon")?.classList.contains("stack-bead-ring")).toBe(busy);
+    expect(home.querySelector(".stack-rail-mark")?.textContent ?? "").toBe(mark);
+    expect(home.title).toBe(`Stack #9 — the stack's own page${note ? `\n${note}` : ""}`);
+  });
+});
+
+describe("the stack page", () => {
+  test("names the stack and renders the arc through markdown", async () => {
+    await start(null);
+    const page = Stack.renderPage();
+    expect(Stack.title()).toBe("Stack #9");
+    expect(Stack.subtitle()).toBe("o/r · 4 layers");
+    expect(page.querySelector("h1")?.textContent).toBe("Stack #9");
+    expect(page.querySelector(".explainer-body strong")?.textContent).toBe("judge");
   });
 
   test("weights and statuses carry a glyph and a word, and a missing entry says so", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((async () => respond(payload())) as typeof fetch);
-    await Stack.load();
-    const section = Stack.renderSection();
-    const weights = [...section.querySelectorAll(".stack-weight")].map((n) => n.textContent);
-    expect(weights).toEqual(["● core", "○ mechanical"]);
-    // This PR's row is marked as this PR, not by its status.
-    expect([...section.querySelectorAll(".stack-status")].map((n) => n.textContent)).toEqual(["✓ reviewed", "○ not opened"]);
-    expect(section.textContent).toContain("No entry from the model for this layer.");
-    expect(section.querySelector(".stack-builds-on")?.textContent).toBe("Builds on #1");
-    expect(section.querySelector(".stack-layer-current .stack-layer-here")?.textContent).toBe("▶ this PR");
-    expect(section.querySelector(".stack-revision-layers")?.textContent).toBe("#1 → #3");
-    expect(section.querySelector(".stack-relation")?.textContent).toBe("later layers replace");
-    expect(section.textContent).toContain("1 item the model named addressed nothing");
+    await start(null);
+    const page = Stack.renderPage();
+    expect([...page.querySelectorAll(".stack-weight")].map((n) => n.textContent)).toEqual(["● core", "○ mechanical", "◐ supporting"]);
+    expect([...page.querySelectorAll(".stack-status")].map((n) => n.textContent)).toEqual([
+      "✓ reviewed", "… processing", "○ not opened", "◐ reviewed at an earlier head",
+    ]);
+    expect(page.textContent).toContain("No entry from the model for this layer.");
+    expect(page.querySelector(".stack-builds-on")?.textContent).toBe("Builds on #1");
+    expect(page.querySelector(".stack-revision-layers")?.textContent).toBe("#1 → #2 → #4");
+    expect(page.querySelector(".stack-relation")?.textContent).toBe("later layers replace");
+    expect(page.textContent).toContain("1 item the model named addressed nothing");
   });
 
-  test("a stale document says so and offers to regenerate", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((async () => respond(payload({ stale: true }))) as typeof fetch);
-    await Stack.load();
-    const section = Stack.renderSection();
-    expect(section.querySelector(".stack-stale")?.textContent).toMatch(/^⚠ Stale/);
-    expect([...section.querySelectorAll("button.explainer-generate")].map((b) => b.textContent)).toEqual(["Regenerate"]);
+  test("while the server writes the guide, the layers are listed by title with no button", async () => {
+    serve(payload({ document: null, generating: true }));
+    await start(null);
+    const page = Stack.renderPage();
+    expect(page.textContent).toContain("Writing the stack guide over 4 layers…");
+    expect(page.querySelectorAll(".stack-layer")).toHaveLength(4);
+    expect(page.querySelector("button.explainer-generate")).toBeNull();
   });
 
-  test("with no document, the layers are still listed and generating posts to the root", async () => {
-    const calls: string[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation((async (url: string, init?: RequestInit) => {
-      calls.push(`${init?.method ?? "GET"} ${url}`);
-      return respond(init?.method === "POST" ? payload() : payload({ document: null }));
-    }) as typeof fetch);
-    await Stack.load();
-    let section = Stack.renderSection();
-    expect(section.querySelectorAll(".stack-layer")).toHaveLength(3);
-    (section.querySelector("button.explainer-generate") as HTMLButtonElement).click();
-    await vi.waitFor(() => expect(Stack.renderSection().querySelector(".stack-weight")).not.toBeNull());
+  test("a stale guide says so and offers to regenerate", async () => {
+    serve(payload({ stale: true }));
+    await start(null);
+    const page = Stack.renderPage();
+    expect(page.querySelector(".stack-stale")?.textContent).toMatch(/^⚠ Stale/);
+    expect([...page.querySelectorAll("button.explainer-generate")].map((b) => b.textContent)).toEqual(["Regenerate"]);
+  });
+
+  test("a failed generation shows its error and retrying posts to the root", async () => {
+    const calls = serve(payload({ document: null, error: "backend down" }), () => respond(payload()));
+    await start(null);
+    const page = Stack.renderPage();
+    expect(page.querySelector(".explainer-error")?.textContent).toBe("backend down");
+    (page.querySelector("button.explainer-generate") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(Stack.renderPage().querySelector(".stack-weight")).not.toBeNull());
     expect(calls).toEqual(["GET /stack", "POST /stack"]);
-    section = Stack.renderSection();
-    expect(section.querySelector("button.explainer-generate")).toBeNull();
   });
 
-  test("a document from another tab is adopted", () => {
+  test("a document from another tab is adopted", async () => {
+    serve(payload({ document: null }));
+    await start(null);
+    const before = changes;
     Stack.onEvent(payload());
-    expect(Stack.renderSection().querySelectorAll(".stack-weight")).toHaveLength(2);
-    expect(changes).toBe(1);
+    expect(Stack.renderPage().querySelectorAll(".stack-weight")).toHaveLength(3);
+    expect(changes).toBe(before + 1);
   });
 });
 
-describe("the layer picker", () => {
-  test("sits after the title and names this PR's place once the stack is read", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((async () => respond(payload())) as typeof fetch);
-    Stack.mountPicker(document.querySelector(".pr-bar")!);
-    expect(document.querySelector(".pr-title")?.nextElementSibling).toBe(picker());
-    expect(picker().querySelector(".stack-picker-toggle")?.textContent).toBe("Stack ▾");
-    await Stack.load();
-    expect(picker().querySelector(".stack-picker-toggle")?.textContent).toBe("Layer 2 of 3 ▾");
+describe("a layer's slice", () => {
+  test("is this layer's entry only: weight with its reason, contribution, and what it builds on", async () => {
+    await start(4);
+    const slice = Stack.renderSlice()!;
+    expect(slice.querySelector("h2")?.textContent).toBe("In stack #9 · layer 4 of 4");
+    expect(slice.querySelector(".stack-weight")?.textContent).toBe("◐ supporting");
+    expect(slice.querySelector(".stack-slice-reason")?.textContent).toBe("thin");
+    expect(slice.querySelector(".explainer-body")?.textContent?.trim()).toBe("The CLI.");
+    expect(slice.querySelector(".stack-builds-on")?.textContent).toBe("Builds on #2");
+    expect(slice.textContent).not.toContain("Builds a");
   });
 
-  test("lists every layer bottom to top with its summary and status", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((async () => respond(payload())) as typeof fetch);
-    Stack.mountPicker(document.querySelector(".pr-bar")!);
-    await Stack.load();
-    openMenu();
-    const items = [...picker().querySelectorAll(".stack-picker-item")];
-    expect(items.map((li) => li.querySelector(".stack-layer-number")?.textContent)).toEqual(["#1", "#2", "#3"]);
-    expect(items[0].querySelector(".stack-picker-summary")?.textContent).toBe("Defines the case schema");
-    expect(items[0].querySelector(".stack-layer-state")?.textContent).toBe("merged");
-    expect(items[0].querySelector(".stack-status")?.textContent).toBe("✓ reviewed");
-    expect(items[1].getAttribute("aria-selected")).toBe("true");
-    expect(items[1].querySelector(".stack-layer-here")?.textContent).toBe("▶ this PR");
-    expect(items[2].querySelector(".stack-picker-summary")).toBeNull();
-    expect(items[2].querySelector(".stack-status")?.textContent).toBe("○ not opened");
+  test("lists only the shared files this layer touches, from its side", async () => {
+    await start(2);
+    const slice = Stack.renderSlice()!;
+    const rows = [...slice.querySelectorAll(".stack-revision")];
+    expect(rows.map((r) => r.querySelector(".stack-revision-path")?.textContent)).toEqual(["a.py"]);
+    expect(rows[0].querySelector(".stack-slice-relation")?.textContent).toBe("Later: #4 replaces this. Earlier: changed by #1.");
   });
 
-  test("Escape and a click outside close the menu", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((async () => respond(payload())) as typeof fetch);
-    Stack.mountPicker(document.querySelector(".pr-bar")!);
-    await Stack.load();
-    openMenu();
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    expect(picker().querySelector(".stack-picker-menu")).toBeNull();
-    openMenu();
-    document.body.click();
-    expect(picker().querySelector(".stack-picker-menu")).toBeNull();
+  test("a layer link in the slice opens that layer", async () => {
+    const calls = serve(payload(), () => respond({ pr: 1, path: "/pr/1" }));
+    await start(2);
+    (Stack.renderSlice()!.querySelector(".stack-builds-on .stack-layer-open") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(navigated).toEqual(["/pr/1/"]));
+    expect(calls).toContain("POST /stack/open/1");
   });
 
-  test("picking a layer opens it on the server and moves this tab to it", async () => {
-    const calls: string[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation((async (url: string, init?: RequestInit) => {
-      calls.push(`${init?.method ?? "GET"} ${url}`);
-      return init?.method === "POST" ? respond({ pr: 3, path: "/pr/3" }) : respond(payload());
-    }) as typeof fetch);
-    Stack.mountPicker(document.querySelector(".pr-bar")!);
-    await Stack.load();
-    openMenu();
-    const pick = picker().querySelectorAll<HTMLButtonElement>(".stack-picker-pick")[2];
-    pick.click();
-    await vi.waitFor(() => expect(navigated).toEqual(["/pr/3/"]));
-    expect(calls).toEqual(["GET /stack", "POST /stack/open/3"]);
-  });
-
-  test("a failed open stays on this layer and shows the error beside the layer", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((async (url: string, init?: RequestInit) =>
-      init?.method === "POST" ? respond({ error: "could not fetch #3" }, 502) : respond(payload())
-    ) as typeof fetch);
-    await Stack.load();
-    await Stack.openLayer(3);
-    expect(navigated).toEqual([]);
-    expect(Stack.renderSection().textContent).toContain("could not fetch #3");
-  });
-
-  test("this PR is not opened again", async () => {
-    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((async () => respond(payload())) as typeof fetch);
-    await Stack.openLayer(2);
-    expect(fetch).not.toHaveBeenCalled();
-    expect(navigated).toEqual([]);
+  test("is absent on the stack page, without a guide, and for a layer with no entry", async () => {
+    await start(null);
+    expect(Stack.renderSlice()).toBeNull();
+    document.querySelector(".stack-rail")?.remove();
+    await start(3);
+    expect(Stack.renderSlice()).toBeNull();
+    document.querySelector(".stack-rail")?.remove();
+    serve(payload({ document: null }));
+    sessionStorage.clear();
+    await start(2);
+    expect(Stack.renderSlice()).toBeNull();
   });
 });

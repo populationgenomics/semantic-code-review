@@ -394,18 +394,17 @@ function _setGlobalFold(fold: FoldMode): void {
  *  mode restores the reviewer's zoom and their hand-set folds exactly. */
 function _renderOverviewMode(app: HTMLElement): void {
   const pane = Explainer.renderPane();
-  // A stack layer's guide to the whole stack leads the document (ADR
-  // 0010).
-  if (Stack.active()) {
-    pane.prepend(Stack.renderSection());
-  }
+  // A stack layer's own slice of the stack document leads its overview
+  // (ADR 0010); the whole document is the stack page's.
+  const slice = Stack.active() ? Stack.renderSlice() : null;
+  if (slice !== null) pane.prepend(slice);
   ExplainerPanel.mount(app, pane, _PANEL_HOST);
   Sidebar.setSectionTree({
     sections: Explainer.sections(),
     activeId: Explainer.activeSectionId(),
     onPick: (id) => Explainer.setActiveSection(id),
     statusOf: (id) => Explainer.sectionStatus(id),
-    lead: Stack.active() ? { label: Stack.label(), onPick: () => Stack.reveal() } : null,
+    lead: slice !== null ? { label: "In the stack", onPick: () => Stack.reveal() } : null,
   });
   Sidebar.render();
   _syncHash();

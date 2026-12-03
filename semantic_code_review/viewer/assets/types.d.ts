@@ -464,7 +464,7 @@ interface StackDocumentLayer {
   number: number;
   title: string;
   state: string;
-  /** One line for the layer picker. Null for a layer the model gave no
+  /** One line for the stack rail. Null for a layer the model gave no
    *  entry. */
   summary: string | null;
   /** Null for a layer the model gave no entry. */
@@ -492,9 +492,10 @@ interface StackDocument {
 }
 
 /** How far a layer has been reviewed: an augmented run at its current
- *  head, augmenting on the server now, mounted without augmentation, or
- *  none of these. */
-type StackLayerStatus = "reviewed" | "processing" | "open" | "not-opened";
+ *  head, augmenting on the server now, mounted without augmentation, an
+ *  augmented run only at a head it has since moved from, or none of
+ *  these. */
+type StackLayerStatus = "reviewed" | "processing" | "open" | "reviewed-earlier" | "not-opened";
 
 interface StackLayer {
   number: number;
@@ -512,6 +513,8 @@ interface StackLayer {
 /** `GET /stack`, `POST /stack`, and the `stack` SSE frame. */
 interface StackPayload {
   number: number;
+  /** `owner/name`. */
+  repo: string;
   /** The stack as GitHub reports it now, bottom to top. */
   layers: StackLayer[];
   document: StackDocument | null;
@@ -519,6 +522,10 @@ interface StackPayload {
   stale: boolean;
   /** False without an LLM backend (`--no-augment`). */
   can_generate: boolean;
+  /** The server is writing the document now. */
+  generating: boolean;
+  /** Why the last generation failed; null when it did not. */
+  error: string | null;
 }
 
 // --- Console stream events --------------------------------------------------

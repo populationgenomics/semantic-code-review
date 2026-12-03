@@ -19,8 +19,9 @@ interface SseHandlers {
   foldSummary?: (payload: SseFoldSummaryEvent) => void;
   explainer?: (payload: SseExplainerEvent) => void;
   stack?: (payload: StackPayload) => void;
-  /** A layer of the stack finished augmenting on the stack's server. */
-  stackStatus?: (payload: { pr: number }) => void;
+  /** A layer of the stack finished augmenting on the stack's server
+   *  (`pr`), or the stack document's generation ended. */
+  stackStatus?: (payload: { pr?: number }) => void;
   done?: (payload: SseDoneEvent) => void;
   consoleDelta?: (payload: SseConsoleDeltaEvent) => void;
   consoleTool?: (payload: SseConsoleToolEvent) => void;
@@ -78,7 +79,7 @@ function connect(endpoint: string, handlers: SseHandlers): EventSource | null {
   if (handlers.foldSummary) wireJson<SseFoldSummaryEvent>("fold-summary", handlers.foldSummary);
   if (handlers.explainer) wireJson<SseExplainerEvent>("explainer", handlers.explainer);
   if (handlers.stack) wireJson<StackPayload>("stack", handlers.stack);
-  if (handlers.stackStatus) wireJson<{ pr: number }>("stack-status", handlers.stackStatus);
+  if (handlers.stackStatus) wireJson<{ pr?: number }>("stack-status", handlers.stackStatus);
   if (handlers.done) wireJson<SseDoneEvent>("done", handlers.done);
   if (handlers.consoleDelta) wireJson<SseConsoleDeltaEvent>("console-delta", handlers.consoleDelta);
   if (handlers.consoleTool) wireJson<SseConsoleToolEvent>("console-tool", handlers.consoleTool);
