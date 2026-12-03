@@ -206,12 +206,16 @@ function renderInit(data: ViewerData): void {
   _wireInputs();
   _restoreHash();
   render();
-  // Being in the mode is what queues the sections a document left
-  // pending, however the mode was reached — the alternative is a
-  // default-opened document that sits unwritten behind per-section
-  // buttons. Never the skeleton: with no document `generateAllPending`
-  // does nothing, and buying one stays on the press.
-  if (_state.mode === "overview") Explainer.generateAllPending();
+  if (_state.mode === "overview") _generateForOverview();
+}
+
+/** Being in overview mode is the request for its document, however the
+ *  mode was reached — the button, or a URL or view state that restores
+ *  it (ADR 0007): the skeleton when there is none, else the sections it
+ *  left pending. Both are no-ops for what exists or is in flight. */
+function _generateForOverview(): void {
+  if (Explainer.hasDocument()) Explainer.generateAllPending();
+  else void Explainer.generate();
 }
 
 /** The mode the viewer opens in, before the URL hash gets a say.
@@ -219,7 +223,7 @@ function renderInit(data: ViewerData): void {
  *  A document that already exists is the natural first screen: it is
  *  what the reviewer generated last time, and showing it spends nothing
  *  (ADR 0007's addendum — a cache hit adds no budget). With no document
- *  the diff stays the default, because entering the mode is what buys
+ *  the diff stays the default, because being in the mode is what buys
  *  the skeleton and that spend is the reviewer's to initiate. */
 function _initialMode(): ViewMode {
   return _explainerEnabled && Explainer.hasDocument() ? "overview" : "diff";
@@ -2257,6 +2261,9 @@ function markExplainerReady(): void {
   if (!_explainerEnabled) return;
   Explainer.markReady();
   _updateModeButton();
+  // A page restored into the mode before the skeleton's inputs existed
+  // has been waiting on this.
+  if (_state.mode === "overview" && !Explainer.hasDocument()) void Explainer.generate();
 }
 
 function _updateStatus(): void {
@@ -2381,14 +2388,7 @@ function _wireInputs(): void {
     overview.addEventListener("click", () => {
       const entering = _state.mode !== "overview";
       setMode(entering ? "overview" : "diff");
-      // Generating is the press's whole point when nothing exists yet;
-      // the pane shows progress while the call is in flight. With a
-      // document already in hand, the sections it left pending are
-      // queued instead — entering the mode is the decision to spend,
-      // and a second press per section asks twice for one choice.
-      if (!entering) return;
-      if (Explainer.hasDocument()) Explainer.generateAllPending();
-      else void Explainer.generate();
+      if (entering) _generateForOverview();
     });
   }
   const reset = document.getElementById("reset-btn");

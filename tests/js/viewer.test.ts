@@ -4599,6 +4599,28 @@ describe("overview mode (ADR 0007)", () => {
       .toContain("active");
   });
 
+  test("a page restored into the mode with no document asks for one", async () => {
+    // Being in the mode is the request, however it was reached (ADR 0007).
+    window.history.replaceState(null, "", "#mode=overview");
+    responsesByUrl["/explainer/skeleton"] = { status: 200, body: DOC };
+    await bootWithExplainer({ status: 404, body: {} }, { pending: false });
+    expect(fetchCalls.filter((c) => c.url === "/explainer/skeleton")).toHaveLength(1);
+    expect(document.querySelectorAll("#app .explainer-map-row")).toHaveLength(1);
+  });
+
+  test("restored into the mode mid-review, it waits for the overview and then asks", async () => {
+    window.history.replaceState(null, "", "#mode=overview");
+    await bootWithExplainer({ status: 404, body: {} }, { pending: true });
+    expect(fetchCalls.some((c) => c.url === "/explainer/skeleton")).toBe(false);
+    expect(document.querySelector("#app .explainer-status")!.textContent).toContain("starts once");
+    expect(document.querySelector("#app .explainer-generate")).toBeNull();
+    queueFetchResponse({ status: 200, body: DOC });
+    lastEventSource().dispatch("overview", { summary: "s", themes: [], groups: [] });
+    await new Promise<void>((r) => setTimeout(r, 0));
+    expect(fetchCalls.filter((c) => c.url === "/explainer/skeleton")).toHaveLength(1);
+    expect(document.querySelectorAll("#app .explainer-map-row")).toHaveLength(1);
+  });
+
   test("opening into a half-written document queues what it left pending", async () => {
     // The spend was authorised when the document was generated; landing
     // in it is not a second decision, and leaving prose unwritten behind

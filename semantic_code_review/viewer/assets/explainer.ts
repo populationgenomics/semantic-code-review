@@ -34,7 +34,11 @@ let _endpoint = "";
 let _data: ViewerData | null = null;
 let _doc: ExplainerDocument | null = null;
 let _activeSectionId: string | null = null;
-let _phase: "absent" | "loading" | "ready" | "error" = "absent";
+// `waiting`: the skeleton was asked for before the server could write
+// it (augmentation unfinished, or another pass running); asked again on
+// a timer and when the overview lands.
+let _phase: "absent" | "loading" | "waiting" | "ready" | "error" = "absent";
+let _waitTimer: number | null = null;
 let _error = "";
 // Set once the overview SSE event lands (or at boot on a page that
 // opened after augmentation): the skeleton is seeded with the overview,
@@ -95,6 +99,8 @@ function init(endpoint: string, data: ViewerData, opts: ExplainerInitOptions = {
   _exportArmed = false;
   _exportError = "";
   _phase = "absent";
+  if (_waitTimer !== null) window.clearTimeout(_waitTimer);
+  _waitTimer = null;
   _error = "";
   _activeSectionId = null;
   // A page that boots after augmentation finished can press the button
@@ -189,6 +195,13 @@ function _passInFlight(id: string): boolean {
 
 async function generate(): Promise<void> {
   if (_doc !== null || _phase === "loading") return;
+  if (!_ready) {
+    // The skeleton's inputs are not on disk yet; `markReady`'s caller
+    // asks again when they are.
+    _phase = "waiting";
+    _onChange?.();
+    return;
+  }
   _phase = "loading";
   _error = "";
   _onChange?.();
@@ -202,9 +215,10 @@ async function generate(): Promise<void> {
     if (r.status === 409 && payload.retry) {
       // Augmentation has not finished, or another pass holds the slot.
       // Both clear on their own, so this is a wait rather than a failure.
-      _phase = "absent";
+      _phase = "waiting";
       _onChange?.();
-      window.setTimeout(() => void generate(), _RETRY_MS);
+      if (_waitTimer !== null) window.clearTimeout(_waitTimer);
+      _waitTimer = window.setTimeout(() => void generate(), _RETRY_MS);
       return;
     }
     if (!r.ok) throw new Error(payload.error || `POST /explainer/skeleton -> ${r.status}`);
@@ -516,6 +530,12 @@ function renderPane(): HTMLElement {
   const pane = _el("div", "explainer");
   if (_phase === "loading") {
     pane.appendChild(_el("p", "explainer-status", "Working out a reading order…"));
+    return pane;
+  }
+  if (_phase === "waiting") {
+    pane.appendChild(
+      _el("p", "explainer-status", "The reading guide starts once this change's review has gone far enough…"),
+    );
     return pane;
   }
   if (_phase === "error") {
