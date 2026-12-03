@@ -22,7 +22,7 @@ Your job is to:
 |---|---|
 | `https://github.com/owner/repo/pull/42` | `scr pr owner/repo 42` |
 | `owner/repo#42` or `owner/repo 42` | `scr pr owner/repo 42` |
-| `owner/repo 190` where 190 is a GitHub stack number | `scr pr owner/repo 190` — the number may be a PR or a stack; a stack opens at its lowest open PR, and the viewer's layer picker reaches the rest |
+| `owner/repo 190` where 190 is a GitHub stack number | `scr pr owner/repo 190` — the number may be a PR or a stack; a stack opens at the stack's own page, and the rail down its left reaches each layer. A stack prints `viewer:` only, with no `run_id:` |
 | `owner/repo` (no number) | `scr pr owner/repo` — `scr pr` shows a picker or auto-selects the single review-requested PR |
 | (empty) | Try to infer the repo from `git remote get-url origin` in the cwd: parse `git@github.com:owner/repo.git` or `https://github.com/owner/repo(.git)?` into `owner/repo`. If found, run `scr pr owner/repo` (lets the user pick from open PRs requesting their review). If not found, ask the user. |
 
@@ -67,7 +67,7 @@ The command:
 
 That's it. Don't wait for anything, don't poll, don't offer to walk through comments — you never see them. Offer to open the URL only if the browser didn't.
 
-For a PR in a GitHub stack, the viewer serves the whole stack: tell the user the layer picker in the top bar moves between layers.
+For a PR in a GitHub stack, the viewer serves the whole stack: tell the user the rail down the left moves between the stack's page and its layers.
 
 A non-zero exit means the review did not start: `gh` missing or unauthenticated, no PR picked, a fetch failure, or the server failing to start (stderr carries the message and points at the server log). Pass the message through to the user; don't try to fix `gh` yourself.
 

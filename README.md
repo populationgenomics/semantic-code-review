@@ -224,14 +224,16 @@ The three commands you'll actually use:
 - `scr pr <owner/repo> [<number>]` — the same flow against a GitHub
   PR. Omit the number to pick from the open PRs requesting your
   review. A PR in a [stack](https://gh.io/stacks) is served by one
-  server for the whole stack, and a stack number opens its lowest open
-  PR. Each layer is reviewed as its own run, diffed against its parent
-  layer; the top bar's layer picker lists every layer with a one-line
-  summary and whether it has been reviewed, and moves the tab to it
-  (augmenting it the first time). A layer's overview mode leads with a
-  guide to the whole stack — what it builds, each layer's contribution
-  and review weight, files later layers rewrite — generated on request
-  and shared by every layer. Returns at once with the viewer's URL and the run id, like
+  server for the whole stack, and a stack number opens the stack's own
+  page: a guide to what the stack builds, each layer's contribution and
+  review weight, and the files later layers rewrite, written when the
+  server starts. Each layer is reviewed as its own run, diffed against
+  its parent layer. A rail down the left of every page shows the stack
+  as beads on a string — filled once reviewed, square once merged,
+  sized by review weight — and moves the tab to a layer (augmenting it
+  the first time); `s` expands it to a one-line summary per layer. A
+  layer's overview mode leads with that layer's own part of the guide.
+  Returns at once with the viewer's URL and the run id, like
   `scr review`; the server keeps running until the tab has been closed
   for the idle period. Needs the `gh` CLI on `PATH` and authenticated.
 

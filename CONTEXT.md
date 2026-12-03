@@ -955,7 +955,8 @@ either surfaces both. Sub-hunk narrowing would key on [[annotation-span]] ranges
 **Stack document**
 The account of a whole GitHub stack — Arc, Layers (contribution,
 builds-on, review weight), Revisions (files more than one layer
-touches) — read from any layer run of the stack (ADR 0010). One pass
+touches) — shown whole on the stack page, and each layer's own entry
+at the top of that layer's overview (ADR 0010). One pass
 (`augment/stack_doc.py`) over every layer's title, description,
 diffstat and hunk headers, with the multi-layer file list computed and
 seeded; no layer augmentation and no tools, since the document exists to
@@ -964,21 +965,40 @@ say which layers to spend those on. Stored once per stack at
 (`stack_doc_schema.document_path`), beside the layer runs that share it;
 it records each layer's `(number, head_sha, state)` and reads as stale
 when the stack no longer matches, and a `format`: a file of another
-format is not read. Each layer has a one-line `summary` for the layer
-picker.
+format is not read. Each layer has a one-line `summary` for the stack
+rail.
 
 A stacked PR is served by its stack's server (`review/stack_server.py`):
 one process, a session per layer opened, mounted at `/pr/<n>`, each
-augmented on its own thread when opened. Its record is
-`<runs-root>/stacks/<owner>-<repo>-stack<n>.server.json`; `scr pr` on a
-layer reuses that server (`servers.ensure_stack_layer`: `POST
-/stack/open/<n>` to it) or starts one with the layer open. Its root
-serves `GET /stack` (the layers with each one's review status —
-`reviewed`, `processing`, `open`, `not-opened` — and the document),
-`POST /stack` (generate; press-triggered, one at a time) and
+augmented on its own thread when opened. Its root is the stack page
+(`stack.html`, `viewer/assets/stack_page.ts`), with an SSE channel of
+its own at `/events`. Its record is
+`<runs-root>/stacks/<owner>-<repo>-stack<n>.server.json`, its log beside
+it. `scr pr` on a layer reuses that server
+(`servers.ensure_stack_layer`: `POST /stack/open/<n>` to it) or starts
+one with the layer open (`--serve-run`); `scr pr` on the stack's number
+reuses it or starts one with no layer open (`servers.ensure_stack`,
+`--serve-stack <n>`) and lands on the stack page. The server starts
+generating the document when it starts, if it is missing or stale
+(`StackService.start_generation`); it does not regenerate by itself
+after that. Its root serves `GET /stack` (the layers with each one's
+review status — `reviewed`, `processing`, `open`, `reviewed-earlier`,
+`not-opened` — the document, and whether it is stale, `generating`, or
+failed with `error`), `POST /stack` (generate, one at a time) and
 `POST /stack/open/<n>`, all through `StackService` (`review/stack.py`).
-Stack-wide SSE frames (`stack`, `stack-status`) go to every layer's
-channel unbuffered: they are snapshots a tab fetches fresh on load.
+Stack-wide SSE frames (`stack`, `stack-status`) go to every channel
+unbuffered: they are snapshots a tab fetches fresh on load.
+
+Every page of a stack's server shows one subject, the stack or one
+layer, and carries the stack rail (`viewer/assets/stack.ts`) as the
+layout's first cell: the stack icon, then a bead per layer, bottom of
+the stack first. A bead's fill is the layer's review status, its shape
+whether the PR is open (round) or merged/closed (square), its size the
+document's review weight; the tooltip says all three in words. Closed
+(the default) it is beads only; open, each row adds `#n` and the
+summary. Choosing a bead opens the layer and navigates to its mount; the
+payload is kept in sessionStorage so the next page draws the rail before
+asking the server.
 
 **Change explainer**
 The generated document *about* a change, as opposed to the per-hunk
