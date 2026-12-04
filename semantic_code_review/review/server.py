@@ -52,6 +52,7 @@ from . import identity, stream
 from .comments import CommentStore
 from .pending_review import ReviewSink
 from .prefs import PrefsStore
+from .refresh import LayerRefresher
 from .session import Counterpart, ReviewSession, ServerTasks
 from .stack import StackError, StackService
 
@@ -190,6 +191,8 @@ class ServerContext:
 
     done_event: threading.Event
     prefs: PrefsStore
+    #: Refreshes a mounted session from GitHub (ADR 0011).
+    refresher: LayerRefresher
     #: The stack routes, on a stack's server; None elsewhere.
     stack: StackService | None = None
     #: The server's own record — what the stack record and a single-run
@@ -577,8 +580,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._touch()
         raw = self.path.split("?", 1)[0]
-        if raw == "/stack":
-            self._dispatch(self._generate_stack)
+        if raw == "/stack/refresh":
+            self._dispatch(self._refresh_stack)
             return
         if raw.startswith(_STACK_OPEN_PREFIX):
             raw_pr = raw[len(_STACK_OPEN_PREFIX) :]
@@ -610,6 +613,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/reconcile":
             self._dispatch(session.reconcile)
+            return
+        if path == "/refresh":
+            prefix = self._mount.prefix
+            self._dispatch(lambda: self.ctx.refresher.refresh(prefix, session))
             return
         if path == "/submit":
             payload = self._body()
@@ -708,13 +715,12 @@ class _Handler(BaseHTTPRequestHandler):
         session = self._mount.session
         self._dispatch(lambda: session.file_text(file_idx))
 
-    def _generate_stack(self) -> dict[str, Any]:
-        """`POST /stack`: write the document and fan it out to every tab
-        of every layer.
+    def _refresh_stack(self) -> dict[str, Any]:
+        """`POST /stack/refresh`: re-read the stack, start writing its
+        document if it is missing or stale, and tell every page when
+        that ends.
         """
-        payload = self._require_stack().generate()
-        self.ctx.publish_all("stack", payload)
-        return payload
+        return self._require_stack().refresh(lambda: self.ctx.publish_all("stack-status", {}))
 
     def _signal_done(self) -> None:
         time.sleep(0.05)
@@ -786,6 +792,7 @@ class ReviewServer:
         debug: bool = False,
         explainer: bool = False,
         stack: StackService | None = None,
+        refresher: LayerRefresher | None = None,
         prefs_path: Path | None = None,
     ) -> None:
         """`argv` is what `scr runs restart` re-executes (after the program
@@ -807,6 +814,7 @@ class ReviewServer:
         self.ctx = ServerContext(
             done_event=self.done_event,
             prefs=PrefsStore(prefs_path if prefs_path is not None else paths.default_viewer_prefs_path()),
+            refresher=refresher if refresher is not None else LayerRefresher(),
             stack=stack,
             last_activity=time.time(),
             stack_channel=Channel() if stack is not None and run_dir is None else None,
@@ -851,6 +859,39 @@ class ReviewServer:
                 raise ValueError(f"a session is already mounted at {prefix!r}")
             self.ctx.mounts[prefix] = Mount(prefix=prefix, session=session, channel=channel)
         return session
+
+    def unmount(self, prefix: str) -> Mount:
+        """Take the session at `prefix` off the server and return its
+        mount, still live for the tabs holding it: `retire` ends it,
+        once whatever replaces it is mounted.
+
+        Raises:
+            ValueError: nothing is mounted at `prefix`.
+        """
+        with self.ctx.mounts_lock:
+            mount = self.ctx.mounts.pop(prefix, None)
+        if mount is None:
+            raise ValueError(f"no session is mounted at {prefix!r}")
+        return mount
+
+    def restore(self, mount: Mount) -> None:
+        """Put back a mount `unmount` took, when nothing replaced it.
+
+        Raises:
+            ValueError: something is mounted at its prefix.
+        """
+        with self.ctx.mounts_lock:
+            if mount.prefix in self.ctx.mounts:
+                raise ValueError(f"a session is already mounted at {mount.prefix!r}")
+            self.ctx.mounts[mount.prefix] = mount
+
+    def retire(self, mount: Mount, *, run_id: str) -> None:
+        """End an unmounted session: its tabs are told the mount now
+        holds run `run_id` (`moved`), then its streams close.
+        """
+        mount.channel.publish("moved", {"run_id": run_id}, buffer=False)
+        mount.session.close()
+        mount.channel.close()
 
     def mounted(self, prefix: str) -> ReviewSession | None:
         """The session at `prefix`, if one is mounted."""

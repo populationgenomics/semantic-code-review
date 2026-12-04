@@ -449,6 +449,9 @@ def _pr_block(diff: AnnotatedDiff, meta: dict[str, Any]) -> dict[str, Any]:
         "head_sha": diff.pr.head_sha,
         "author": (meta.get("author") or {}).get("login", ""),
         "url": meta.get("url", ""),
+        # open | merged | closed; None for a local review, and for a PR
+        # run materialised before the state was recorded.
+        "state": str(meta["state"]).lower() if meta.get("state") else None,
         "summary": ov.summary if ov else "",
         "themes": ov.themes if ov else [],
         "callgraph_edges": [e.model_dump(by_alias=True) for e in (ov.callgraph_edges if ov else [])],

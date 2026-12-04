@@ -6,7 +6,7 @@
 // session at `/pr/<n>`, and serves the stack routes at its root, outside
 // any mount: `GET /stack` (the layers as GitHub reports them now, each
 // one's review status, the shared document, whether it is stale or being
-// written), `POST /stack` (generate the document) and
+// written), `POST /stack/refresh` (re-read it, rewriting a stale document) and
 // `POST /stack/open/<n>` (mount a layer, starting its augmentation).
 // Every page shows one subject, the stack or one layer; the rail says
 // which and is the way between them. Moving is a navigation: the server
@@ -25,6 +25,7 @@
 import { renderMarkdown } from "./console_render";
 import { LayoutDividers } from "./layout_dividers";
 import { Prefs } from "./prefs";
+import { Refresh } from "./refresh";
 
 /** The layer this page shows; null on the stack page. */
 let _pr: number | null = null;
@@ -32,7 +33,6 @@ let _enabled = false;
 let _payload: StackPayload | null = null;
 let _loading = false;
 // A generation this tab asked for; one the server started is in the payload.
-let _generating = false;
 let _error = "";
 let _onChange: (() => void) | null = null;
 let _navigate: ((path: string) => void) | null = null;
@@ -80,7 +80,6 @@ function init(pr: number | null, hooks: StackHooks): void {
   _pr = pr;
   _payload = _cached();
   _loading = false;
-  _generating = false;
   _error = "";
   _opening = null;
   _openErrors = Object.create(null);
@@ -109,25 +108,15 @@ async function load(): Promise<void> {
   _changed();
 }
 
-async function generate(): Promise<void> {
-  if (_generating) return;
-  _generating = true;
+/** Re-read the stack from GitHub; the server starts rewriting the
+ *  guide when the stack no longer matches it (ADR 0011). */
+async function refresh(): Promise<StackRefreshed> {
+  const found = await Refresh.post<StackRefreshed>("/stack/refresh");
+  // The slot is taken before the server answers, so the answer predates it.
+  _adopt({ ...found, generating: found.changed && found.can_generate });
   _error = "";
   _changed();
-  try {
-    _adopt(await _request("POST", "/stack"));
-  } catch (e) {
-    _error = _message(e);
-  }
-  _generating = false;
-  _changed();
-}
-
-/** A tab of this or another page generated the document; adopt it
- *  rather than pay again. */
-function onEvent(payload: StackPayload): void {
-  _adopt(payload);
-  _changed();
+  return found;
 }
 
 /** Move this tab to layer `pr`'s review, mounting it on the server first
@@ -182,7 +171,7 @@ function _message(e: unknown): string {
 }
 
 function _isGenerating(): boolean {
-  return _generating || _payload?.generating === true;
+  return _payload?.generating === true;
 }
 
 function _entry(pr: number): StackDocumentLayer | null {
@@ -398,27 +387,27 @@ function renderPage(): HTMLElement {
     page.appendChild(_el("p", "explainer-status", `Writing the stack guide over ${_payload.layers.length} layers…`));
   } else if (failed) {
     page.appendChild(_el("p", "explainer-status explainer-error", failed));
-    if (_payload.can_generate) page.appendChild(_button("Retry", () => void generate()));
+    if (_payload.can_generate) page.appendChild(_el("p", "explainer-status", "Refresh tries again."));
   } else if (doc === null) {
     page.appendChild(
       _el(
         "p",
         "explainer-status",
         _payload.can_generate
-          ? "No stack guide yet."
+          ? "No stack guide yet. Refresh writes it."
           : "No stack guide: this server has no LLM backend (--no-augment).",
       ),
     );
-    if (_payload.can_generate) page.appendChild(_button("Generate stack guide", () => void generate()));
   } else if (_payload.stale) {
     page.appendChild(
       _el(
         "p",
         "explainer-status stack-stale",
-        "⚠ Stale: the stack has moved since this guide was written (a push, or a layer added or merged).",
+        _payload.can_generate
+          ? "⚠ Stale: the stack has moved since this guide was written (a push, or a layer added or merged). Refresh rewrites it."
+          : "⚠ Stale: the stack has moved since this guide was written (a push, or a layer added or merged).",
       ),
     );
-    if (_payload.can_generate) page.appendChild(_button("Regenerate", () => void generate()));
   }
   if (doc !== null) {
     page.appendChild(_markdown(doc.arc));
@@ -641,8 +630,7 @@ export const Stack = {
   init,
   active,
   load,
-  generate,
-  onEvent,
+  refresh,
   openLayer,
   mountRail,
   title,

@@ -3,11 +3,11 @@
 // The page whose subject is the stack rather than one of its layers:
 // the rail, and the stack's document in the main pane. It has no review
 // session behind it — no `/data.json`, no comments — only the stack
-// routes and the root SSE channel, which carries `stack` (a document
-// was written) and `stack-status` (a layer's review or the document's
-// generation moved).
+// routes and the root SSE channel, which carries `stack-status` (a
+// layer's review or the document's generation moved).
 
 import { Prefs } from "./prefs";
+import { Refresh } from "./refresh";
 import { Sse } from "./sse";
 import { Stack } from "./stack";
 
@@ -22,9 +22,11 @@ async function boot(): Promise<void> {
   };
   Stack.init(null, { onChange: paint, navigate: (path) => window.location.assign(path) });
   Stack.mountRail(layout);
+  const bar = document.querySelector(".pr-bar");
+  if (bar === null) throw new Error("stack page shell is missing .pr-bar");
+  Refresh.mount(bar, null, async () => ({ text: Refresh.describeStack(await Stack.refresh()) }));
   paint();
   Sse.connect("", {
-    stack: (payload) => Stack.onEvent(payload),
     stackStatus: () => void Stack.load(),
   });
   await Stack.load();

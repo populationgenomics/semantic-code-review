@@ -109,6 +109,41 @@ body {
   padding: 4px 10px; font-size: 12px; border-radius: 6px; cursor: pointer;
 }
 
+/* --- Refresh (ADR 0011) --------------------------------------------------- */
+.refresh { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.refresh-btn {
+  background: transparent; border: 1px solid var(--border); color: var(--fg-muted);
+  padding: 4px 10px; font-size: 12px; border-radius: 6px; cursor: pointer; white-space: nowrap;
+}
+.refresh-btn:hover:not(:disabled) { color: var(--fg); border-color: var(--fg-dim); }
+.refresh-btn:disabled { opacity: 0.6; cursor: default; }
+.refresh-status {
+  font-family: var(--ui); font-size: 12px; color: var(--fg-muted);
+  max-width: 36ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* A refusal is marked by the sign as well as the colour. */
+.refresh-status.refresh-error { color: var(--err); }
+.refresh-status.refresh-error::before { content: "✕ "; }
+.refresh-note {
+  position: fixed; top: 52px; right: 16px; z-index: 60; max-width: min(560px, 90vw);
+  background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px 14px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  font-family: var(--ui); font-size: 13px; color: var(--fg);
+}
+.refresh-note p { margin: 0 0 8px; }
+.refresh-note ul { margin: 0 0 10px; padding: 0; list-style: none; max-height: 40vh; overflow: auto; }
+.refresh-note li { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; min-width: 0; }
+.refresh-note code { font-size: 12px; white-space: nowrap; }
+.refresh-note-state {
+  font-size: 11px; color: var(--fg-muted); border: 1px solid var(--border); border-radius: 4px;
+  padding: 0 5px; white-space: nowrap;
+}
+.refresh-note-body { color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.refresh-note-close {
+  background: transparent; border: 1px solid var(--border); color: var(--fg-muted);
+  padding: 3px 10px; font-size: 12px; border-radius: 6px; cursor: pointer;
+}
+
 /* --- Layout: sidebar + main ---------------------------------------------- */
 .layout {
   display: flex;

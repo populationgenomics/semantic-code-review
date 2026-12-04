@@ -127,6 +127,9 @@ interface PRBlock {
   head_sha: string;
   author: string;
   url: string;
+  /** `open`, `merged` or `closed`; null for a local review and for a
+   *  PR run materialised before the state was recorded. */
+  state?: string | null;
   summary: string;
   themes: string[];
   callgraph_edges: OverviewEdge[];
@@ -510,7 +513,29 @@ interface StackLayer {
   path: string;
 }
 
-/** `GET /stack`, `POST /stack`, and the `stack` SSE frame. */
+/** `POST /stack/refresh` (ADR 0011). */
+interface StackRefreshed extends StackPayload {
+  /** The document is missing or was written over other layers. */
+  changed: boolean;
+}
+
+/** `POST <mount>/refresh` for a head that has not moved, and the
+ *  `refreshed` SSE frame (ADR 0011). */
+interface LayerRefreshed {
+  moved: false;
+  state: string;
+  comments: { added: number; updated: number; removed: number };
+  pending_review: SsePendingReviewEvent;
+}
+
+/** `POST <mount>/refresh` once the mount holds the run at the new head. */
+interface LayerMoved {
+  moved: true;
+  head_sha: string;
+  run_id: string;
+}
+
+/** `GET /stack`. */
 interface StackPayload {
   number: number;
   /** `owner/name`. */

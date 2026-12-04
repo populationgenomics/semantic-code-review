@@ -82,12 +82,17 @@ class _Host:
         self.mounts: set[int] = set()
         self.augmenting: set[int] = set()
         self.opened: list[paths.RunDir] = []
+        self.replaced: list[paths.RunDir] = []
 
     def open_run(self, run_dir: paths.RunDir) -> str:
         self.opened.append(run_dir)
         number = int(json.loads(run_dir.meta.read_text())["number"])
         self.mounts.add(number)
         return stack_routes.mount_prefix(number)
+
+    def replace_run(self, run_dir: paths.RunDir) -> str:
+        self.replaced.append(run_dir)
+        return stack_routes.mount_prefix(int(json.loads(run_dir.meta.read_text())["number"]))
 
     def mounted(self, pr_number: int) -> str | None:
         return stack_routes.mount_prefix(pr_number) if pr_number in self.mounts else None
@@ -100,6 +105,23 @@ def _service(tmp_path: pathlib.Path, generate=None, host: _Host | None = None) -
     return stack_routes.StackService(
         repo="o/r", stack_number=9, runs_root=tmp_path, host=host or _Host(), generate=generate
     )
+
+
+def _written(service: stack_routes.StackService) -> dict:
+    """Write the document as the server does at start, and read it back."""
+    ended = threading.Event()
+    service.start_generation(ended.set)
+    assert ended.wait(timeout=5)
+    return service.read()
+
+
+def _refreshed(service: stack_routes.StackService) -> dict:
+    """Refresh, and wait out the generation it started, if any."""
+    ended = threading.Event()
+    payload = service.refresh(ended.set)
+    if payload["changed"] and payload["can_generate"]:
+        assert ended.wait(timeout=5)
+    return payload
 
 
 @pytest.fixture
@@ -134,11 +156,11 @@ def test_generate_writes_once_and_reuses_a_current_document(tmp_path, monkeypatc
     gh = _GitHub(monkeypatch, stack)
     gen = _Generator()
     service = _service(tmp_path, gen)
-    first = service.generate()
+    first = _written(service)
     assert first["document"]["arc"] == "the arc"
     assert [x["summary"] for x in first["layers"]] == ["does 1", "does 2"]
     assert (tmp_path / "stacks" / "o-r-stack9.json").exists()
-    service.generate()
+    _written(service)
     assert (gen.calls, gh.source_fetches) == (1, 1)
 
 
@@ -146,18 +168,54 @@ def test_a_moved_layer_makes_the_document_stale_and_generate_rewrites_it(tmp_pat
     gh = _GitHub(monkeypatch, stack)
     gen = _Generator()
     service = _service(tmp_path, gen)
-    service.generate()
+    _written(service)
     gh.stack = github_stack.PrStack(number=9, layers=[_layer(1), _layer(2, sha="b")])
     assert service.read()["stale"] is True
-    assert service.generate()["stale"] is False
+    assert _written(service)["stale"] is False
     assert gen.calls == 2
 
 
 def test_generate_without_a_backend_is_refused(tmp_path, monkeypatch, stack) -> None:
     _GitHub(monkeypatch, stack)
     with pytest.raises(stack_routes.StackError) as e:
-        _service(tmp_path).generate()
+        _service(tmp_path).start_generation(lambda: None)
     assert e.value.status == 409
+
+
+def test_refresh_rewrites_the_document_only_when_the_stack_moved(tmp_path, monkeypatch, stack) -> None:
+    gh = _GitHub(monkeypatch, stack)
+    gen = _Generator()
+    service = _service(tmp_path, gen)
+    # Missing: the first refresh writes it.
+    first = _refreshed(service)
+    assert (first["changed"], first["document"], gen.calls) == (True, None, 1)
+    # Current: GitHub is asked, nothing is written.
+    again = _refreshed(service)
+    assert (again["changed"], again["stale"], again["document"]["arc"], gen.calls) == (False, False, "the arc", 1)
+    gh.stack = github_stack.PrStack(number=9, layers=[_layer(1), _layer(2, sha="b")])
+    moved = _refreshed(service)
+    assert (moved["changed"], moved["stale"], gen.calls) == (True, True, 2)
+    assert service.read()["stale"] is False
+
+
+def test_refresh_without_a_backend_reports_the_change_and_writes_nothing(tmp_path, monkeypatch, stack) -> None:
+    _GitHub(monkeypatch, stack)
+    payload = _service(tmp_path).refresh(lambda: None)
+    assert (payload["changed"], payload["can_generate"], payload["generating"]) == (True, False, False)
+
+
+def test_reopen_layer_replaces_a_mounted_layers_run(tmp_path, monkeypatch, stack) -> None:
+    _GitHub(monkeypatch, stack)
+    host = _Host()
+    new = _run_dir(tmp_path, 2, {"headRefOid": "b" * 40}, slug="o-r-pr2-bbbbbbbb")
+    monkeypatch.setattr(stack_routes, "materialize_github_pr_run", lambda _url, _root: new)
+    service = _service(tmp_path, host=host)
+    with pytest.raises(stack_routes.StackError) as e:
+        service.reopen_layer(2)
+    assert e.value.status == 409
+    host.mounts.add(2)
+    assert service.reopen_layer(2) == "o-r-pr2-bbbbbbbb"
+    assert host.replaced == [new]
 
 
 def test_a_vanished_stack_is_a_404(tmp_path, monkeypatch) -> None:
@@ -319,7 +377,7 @@ def test_a_generation_started_by_the_server_shows_until_it_ends(tmp_path, monkey
     service.start_generation(ended.set)
     assert service.read()["generating"] is True
     with pytest.raises(stack_routes.StackError, match="already being written"):
-        service.generate()
+        service.refresh(lambda: None)
     release.set()
     assert ended.wait(timeout=5)
     payload = service.read()
@@ -343,7 +401,7 @@ def test_a_failed_generation_is_reported_and_a_retry_clears_it(tmp_path, monkeyp
     assert ended.wait(timeout=5)
     payload = service.read()
     assert (payload["generating"], payload["error"], payload["document"]) == (False, "backend down", None)
-    assert service.generate()["error"] is None
+    assert _written(service)["error"] is None
 
 
 def test_health_under_a_mount_is_that_layers(stack_srv) -> None:
@@ -355,19 +413,23 @@ def test_health_under_a_mount_is_that_layers(stack_srv) -> None:
     assert (root["run_id"], sorted(root["mounts"])) == (None, ["/pr/1", "/pr/2"])
 
 
-def test_generating_fans_the_document_out_live_to_every_layer(stack_srv) -> None:
+def test_the_refresh_route_tells_every_layer_when_the_document_is_written(stack_srv) -> None:
     queues = {}
     for n in (1, 2):
         channel = stack_srv.ctx.mounts[f"/pr/{n}"].channel
         queues[n] = queue.Queue()
         channel.subscribers.append(queues[n])
-    code, payload = _post(f"{stack_srv.url()}/stack")
-    assert code == 200
+    code, payload = _post(f"{stack_srv.url()}/stack/refresh")
+    assert (code, payload["changed"]) == (200, True)
     for n in (1, 2):
-        ev = queues[n].get_nowait()
-        assert (ev.event_type, ev.payload, ev.id) == ("stack", payload, None)
+        ev = queues[n].get(timeout=5)
+        assert (ev.event_type, ev.id) == ("stack-status", None)
         # Not replayed: a tab that loads later fetches the stack fresh.
         assert stack_srv.ctx.mounts[f"/pr/{n}"].channel.buffer == []
+    assert _get(f"{stack_srv.url()}/stack")[1]["document"]["arc"] == "the arc"
+    assert _post(f"{stack_srv.url()}/stack/refresh")[1]["changed"] is False
+    # Refresh is the one way to ask for the document.
+    assert _post(f"{stack_srv.url()}/stack")[0] == 404
 
 
 def test_the_open_route_refuses_a_non_numeric_layer(stack_srv) -> None:
@@ -420,6 +482,42 @@ def test_open_run_mounts_records_and_retargets_restart(tmp_path, monkeypatch) ->
         server.srv.stop()
         server.remove_records()
     assert not run_dir.server_json.exists()
+
+
+def test_replace_run_swaps_the_mount_and_sends_the_old_tabs_on(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(ReviewSession, "resume_pending_review", lambda _self: None)
+    runs = tmp_path / "runs"
+    old = _run_dir(runs, 2)
+    new = _run_dir(runs, 2, {"headRefOid": "b" * 40}, slug="o-r-pr2-bbbbbbbb")
+    for run_dir in (old, new):
+        run_dir.raw_diff.write_text("", encoding="utf-8")
+    cfg = ReviewConfig(runs_root=runs, augment=False, open_browser=False)
+    argv = ["pr", "o/r", "9", "--runs-root", str(runs), servers.SERVE_STACK_FLAG, "9"]
+    server = stack_server.StackServer(
+        repo="o/r", stack_number=9, runs_root=runs, cfg=cfg, config_for=lambda _rd: cfg, argv=argv
+    )
+    with pytest.raises(ValueError, match="not mounted"):
+        server.replace_run(new)
+    server.srv.start()
+    try:
+        server.open_run(old)
+        old_mount = server.srv.ctx.mounts["/pr/2"]
+        q: queue.Queue = queue.Queue()
+        old_mount.channel.subscribers.append(q)
+        assert server.replace_run(new) == "/pr/2"
+        assert server.srv.mounted("/pr/2").run_dir.slug == new.slug
+        ev = q.get(timeout=5)
+        assert (ev.event_type, ev.payload, ev.id) == ("moved", {"run_id": new.slug}, None)
+        # The old run is no longer served; the new one is recorded at the mount.
+        assert not old.server_json.exists()
+        assert stream.read_server_info(new).url == server.srv.url() + "/pr/2"
+        assert _get(f"{server.srv.url()}/pr/2/health")[1]["run_id"] == new.slug
+        # Replacing a run with itself is nothing.
+        assert server.replace_run(new) == "/pr/2"
+    finally:
+        server.srv.stop()
+        server.remove_records()
+    assert not new.server_json.exists()
 
 
 # --- servers.ensure_stack_layer: reaching the stack's server ---------------------

@@ -97,6 +97,7 @@ _PR_FIELDS = [
     "changedFiles",
     "files",
     "number",
+    "state",
 ]
 
 
@@ -116,6 +117,32 @@ def _fetch_pr_meta(ref: PRRef) -> dict:
         # (auth, rate-limit, permissions), not an environment problem.
         raise GhFetchError(f"gh pr view failed: {stderr.strip()}")
     return json.loads(stdout)
+
+
+@dataclass(frozen=True)
+class PrNow:
+    """Where a PR stands on GitHub now: its head, and `open`, `merged`
+    or `closed`.
+    """
+
+    head_sha: str
+    state: str
+
+
+def fetch_pr_now(ref: PRRef) -> PrNow:
+    """The PR's head and state, in one call — what a refresh compares a
+    run against (ADR 0011).
+
+    Raises:
+        GhFetchError: GitHub could not be asked.
+    """
+    rc, stdout, stderr = git_ops.gh_capture(
+        "pr", "view", str(ref.number), "--repo", ref.slug, "--json", "headRefOid,state"
+    )
+    if rc != 0:
+        raise GhFetchError(f"gh pr view failed: {stderr.strip()}")
+    body = json.loads(stdout)
+    return PrNow(head_sha=str(body["headRefOid"]), state=str(body["state"]).lower())
 
 
 def _fetch_pr_diff(ref: PRRef) -> str:
@@ -228,6 +255,8 @@ __all__ = [
     "GhMissingError",
     "GithubResolved",
     "PRRef",
+    "PrNow",
+    "fetch_pr_now",
     "materialize_github_pr_run",
     "parse_pr_url",
     "preflight_gh",

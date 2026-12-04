@@ -254,31 +254,39 @@ describe("the stack page", () => {
     expect(page.querySelector("button.explainer-generate")).toBeNull();
   });
 
-  test("a stale guide says so and offers to regenerate", async () => {
+  test("a stale guide says so and points at refresh, the one way to ask", async () => {
     serve(payload({ stale: true }));
     await start(null);
     const page = Stack.renderPage();
-    expect(page.querySelector(".stack-stale")?.textContent).toMatch(/^⚠ Stale/);
-    expect([...page.querySelectorAll("button.explainer-generate")].map((b) => b.textContent)).toEqual(["Regenerate"]);
+    expect(page.querySelector(".stack-stale")?.textContent).toMatch(/^⚠ Stale.*Refresh rewrites it\.$/);
+    expect(page.querySelector("button.explainer-generate")).toBeNull();
   });
 
-  test("a failed generation shows its error and retrying posts to the root", async () => {
-    const calls = serve(payload({ document: null, error: "backend down" }), () => respond(payload()));
+  test("a failed generation shows its error and points at refresh", async () => {
+    serve(payload({ document: null, error: "backend down" }));
     await start(null);
     const page = Stack.renderPage();
     expect(page.querySelector(".explainer-error")?.textContent).toBe("backend down");
-    (page.querySelector("button.explainer-generate") as HTMLButtonElement).click();
-    await vi.waitFor(() => expect(Stack.renderPage().querySelector(".stack-weight")).not.toBeNull());
-    expect(calls).toEqual(["GET /stack", "POST /stack"]);
+    expect(page.textContent).toContain("Refresh tries again.");
+    expect(page.querySelector("button.explainer-generate")).toBeNull();
   });
 
-  test("a document from another tab is adopted", async () => {
-    serve(payload({ document: null }));
+  test("refresh posts to the root and shows the guide being rewritten when the stack changed", async () => {
+    const calls = serve(payload({ stale: true }), () => respond({ ...payload({ stale: true }), changed: true }));
     await start(null);
-    const before = changes;
-    Stack.onEvent(payload());
-    expect(Stack.renderPage().querySelectorAll(".stack-weight")).toHaveLength(3);
-    expect(changes).toBe(before + 1);
+    const found = await Stack.refresh();
+    expect(found.changed).toBe(true);
+    expect(calls).toEqual(["GET /stack", "POST /stack/refresh"]);
+    expect(Stack.renderPage().textContent).toContain("Writing the stack guide over 4 layers…");
+  });
+
+  test("refresh of an unchanged stack leaves the guide as it is", async () => {
+    serve(payload(), () => respond({ ...payload(), changed: false }));
+    await start(null);
+    expect((await Stack.refresh()).changed).toBe(false);
+    const page = Stack.renderPage();
+    expect(page.textContent).not.toContain("Writing the stack guide");
+    expect(page.querySelectorAll(".stack-weight")).toHaveLength(3);
   });
 });
 

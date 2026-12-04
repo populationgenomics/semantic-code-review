@@ -52,6 +52,13 @@ class LayerHost(Protocol):
         """
         ...
 
+    def replace_run(self, run_dir: paths.RunDir) -> str:
+        """Mount `run_dir`'s session in place of the one its layer is
+        mounted as, start its augmentation, and send the old session's
+        tabs to it; return the mount prefix.
+        """
+        ...
+
     def mounted(self, pr_number: int) -> str | None:
         """The mount prefix of layer `pr_number`, if it is mounted."""
         ...
@@ -146,27 +153,38 @@ class StackService:
         stack = self._current()
         return self._payload(stack, stack_doc_schema.load_document(self._path))
 
-    def generate(self) -> dict[str, Any]:
-        """Generate the document over the stack as it stands, persist it,
-        and answer as `read` does. A document already current for these
-        layers is returned without a call.
+    def refresh(self, done: Callable[[], None]) -> dict[str, Any]:
+        """Re-read the stack and, when its document is missing or was
+        written over other layers, start writing it (`start_generation`,
+        with `done`). No layer is re-reviewed. Answers as `read` does,
+        plus `changed`: whether the document no longer matches the
+        stack.
 
         Raises:
-            StackError: 409 with no LLM backend, or while another
-                generation runs (`retry`); 502 when GitHub cannot be
-                asked; 404 when the stack is gone.
+            StackError: 409 while a generation runs (`retry`); 502 when
+                GitHub cannot be asked; 404 when the stack is gone.
         """
-        self._take_slot()
-        return self._generate_and_release()
+        stack = self._current()
+        try:
+            doc = stack_doc_schema.load_document(self._path)
+        except stack_doc_schema.StackDocumentCorrupt:
+            log.warning("stack document is unreadable — it will be rewritten", exc_info=True)
+            doc = None
+        changed = doc is None or doc.key != stack_doc_schema.stack_key(stack)
+        if changed and self._generate is not None:
+            self.start_generation(done)
+        return {**self._payload(stack, doc), "changed": changed}
 
     def start_generation(self, done: Callable[[], None]) -> None:
-        """Generate on a thread, as `generate` does, and call `done` when
-        it ends either way. The slot is taken before this returns, so a
+        """Write the document over the stack as it stands, on a thread,
+        and call `done` when that ends either way. A document already
+        current for these layers is kept without a call. The slot is taken before this returns, so a
         page loaded at once reads `generating`. A failure is logged and
         kept for `read` to report.
 
         Raises:
-            StackError: as `generate`, for what is known before the call.
+            StackError: 409 with no LLM backend, or while another
+                generation runs (`retry`).
         """
         self._take_slot()
 
@@ -188,7 +206,12 @@ class StackService:
         self._error = None
 
     def _generate_and_release(self) -> dict[str, Any]:
-        """`generate`'s body, holding the slot `_take_slot` took."""
+        """Write the document, holding the slot `_take_slot` took.
+
+        Raises:
+            StackError: 502 when GitHub cannot be asked; 404 when the
+                stack is gone.
+        """
         assert self._generate is not None
         try:
             stack = self._current()
@@ -236,6 +259,25 @@ class StackService:
                     raise StackError(502, f"could not fetch #{pr_number}: {e}") from e
                 prefix = self._host.open_run(run_dir)
         return {"pr": pr_number, "path": prefix}
+
+    def reopen_layer(self, pr_number: int) -> str:
+        """Mount layer `pr_number`'s run at its current head in place of
+        the session it is mounted as (a refresh that found the head
+        moved, ADR 0011); return the new run's id.
+
+        Raises:
+            StackError: 409 when the layer is not mounted; 502 when
+                GitHub cannot be asked.
+        """
+        with self._opening:
+            if self._host.mounted(pr_number) is None:
+                raise StackError(409, f"#{pr_number} is not open on this server")
+            try:
+                run_dir = materialize_github_pr_run(f"https://github.com/{self.repo}/pull/{pr_number}", self._runs_root)
+            except git_ops.GhError as e:
+                raise StackError(502, f"could not fetch #{pr_number}: {e}") from e
+            self._host.replace_run(run_dir)
+        return run_dir.slug
 
     def _current(self) -> github_stack.PrStack:
         try:

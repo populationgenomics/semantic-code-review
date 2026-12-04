@@ -31,11 +31,11 @@ from ..augment.prompts import PROMPT_VERSION
 from ..cache.store import CacheStore
 from ..fetch import github_stack
 from ..viewer.build_json import build_pending_viewer_json
-from . import identity, pending_review, runner, servers
+from . import identity, pending_review, refresh, runner, servers
 from . import stack as stack_routes
 from .config import ReviewConfig
 from .server import ReviewServer
-from .session import ServerTasks
+from .session import ReviewSession, ServerTasks
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +82,7 @@ class StackServer:
             port=cfg.port,
             debug=cfg.debug,
             stack=self.service,
+            refresher=refresh.LayerRefresher(follow=self._follow, processing=self._prefix_processing),
         )
 
     # --- stack_routes.LayerHost ------------------------------------------
@@ -93,6 +94,44 @@ class StackServer:
     def processing(self, pr_number: int) -> bool:
         with self._lock:
             return pr_number in self._processing
+
+    def replace_run(self, run_dir: paths.RunDir) -> str:
+        """Mount `run_dir` where its layer is mounted now, in place of
+        that session; the old session's tabs are sent to it once it is
+        up. A layer mounted as `run_dir` already is left as it is.
+
+        Raises:
+            ValueError: `run_dir` is not a PR run, or its layer is not
+                mounted.
+        """
+        meta = json.loads(run_dir.meta.read_text(encoding="utf-8"))
+        prefix = stack_routes.mount_prefix(int(meta["number"]))
+        held = self.srv.mounted(prefix)
+        if held is None:
+            raise ValueError(f"#{meta['number']} is not mounted")
+        if held.run_dir.slug == run_dir.slug:
+            return prefix
+        old = self.srv.unmount(prefix)
+        try:
+            self.open_run(run_dir)
+        except Exception:
+            self.srv.restore(old)
+            raise
+        old_record = old.session.run_dir.server_json
+        with self._lock:
+            self._records = [r for r in self._records if r != old_record]
+        old_record.unlink(missing_ok=True)
+        self.srv.retire(old, run_id=run_dir.slug)
+        self.srv.publish_all("stack-status", {"pr": int(meta["number"])})
+        return prefix
+
+    def _follow(self, _prefix: str, session: ReviewSession) -> str:
+        meta = json.loads(session.run_dir.meta.read_text(encoding="utf-8"))
+        return self.service.reopen_layer(int(meta["number"]))
+
+    def _prefix_processing(self, prefix: str) -> bool:
+        with self._lock:
+            return any(stack_routes.mount_prefix(n) == prefix for n in self._processing)
 
     def open_run(self, run_dir: paths.RunDir) -> str:
         """Mount `run_dir`'s session, record it, and start its

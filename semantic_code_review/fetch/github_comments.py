@@ -222,7 +222,7 @@ def fetch_review_thread_resolution(ref: PRRef) -> dict[int, bool]:
     return {dbid: meta.thread_resolved for dbid, meta in fetch_review_thread_metadata(ref).items()}
 
 
-def fetch_pr_review_comments(ref: PRRef) -> list[Comment]:
+def fetch_pr_review_comments(ref: PRRef, *, require_metadata: bool = False) -> list[Comment]:
     """Return all review comments on the PR, mapped to `Comment` records.
 
     Calls `gh api --paginate` with `Accept: application/vnd.github.full+json`
@@ -235,6 +235,8 @@ def fetch_pr_review_comments(ref: PRRef) -> list[Comment]:
 
     Raises `GhError` on subprocess / API failures. Callers wrapping a
     user-facing pipeline should catch and degrade to "no comments".
+    With `require_metadata`, a failed thread-metadata call raises too:
+    a merge into a store matches comments by node id.
     """
     endpoint = f"repos/{ref.slug}/pulls/{ref.number}/comments"
     rc, stdout, stderr = git_ops.gh_capture(
@@ -274,6 +276,8 @@ def fetch_pr_review_comments(ref: PRRef) -> list[Comment]:
     try:
         meta_map = fetch_review_thread_metadata(ref)
     except GhError as e:
+        if require_metadata:
+            raise
         log.warning("could not fetch review-thread metadata for %s: %s", ref.url, e)
         meta_map = {}
     if meta_map:
@@ -406,9 +410,26 @@ def materialize_pr_comments(
     return len(comments)
 
 
+def fetch_placed_pr_comments(run_dir: paths.RunDir, ref: PRRef, head_sha: str) -> list[Comment]:
+    """The PR's review comments as GitHub lists them now, each placed
+    at the run's head — what a refresh merges into the run's store
+    (`CommentStore.merge_upstream`). Writes nothing.
+
+    Raises:
+        GhError: GitHub could not be asked, thread metadata included.
+    """
+    comments = fetch_pr_review_comments(ref, require_metadata=True)
+    repo_git = run_dir.repo_git
+    if repo_git.exists():
+        fetch_comment_commits(repo_git, comments)
+        decorate_with_head_anchors(repo_git, head_sha, comments)
+    return comments
+
+
 __all__ = [
     "decorate_with_head_anchors",
     "fetch_comment_commits",
+    "fetch_placed_pr_comments",
     "fetch_pr_review_comments",
     "fetch_review_thread_metadata",
     "fetch_review_thread_resolution",

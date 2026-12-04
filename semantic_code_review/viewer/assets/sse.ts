@@ -4,8 +4,8 @@
 // per-type JSON payload, and dispatches to typed handlers the
 // caller registers. The wire format is one EventSource frame per
 // pipeline phase (overview-start, overview, overview-failed,
-// hunk-start, hunk, fold-summary, explainer, stack, stack-status, done, comment,
-// comment-deleted, listening, pending-review); payload shapes live in
+// hunk-start, hunk, fold-summary, explainer, stack-status, done, comment,
+// comment-deleted, listening, pending-review, refreshed, moved); payload shapes live in
 // `types.d.ts`. Replay on reconnect is handled by the browser's
 // EventSource implementation (it sends Last-Event-ID automatically;
 // the server replays from its buffer).
@@ -18,7 +18,6 @@ interface SseHandlers {
   hunk?: (payload: SseHunkEvent) => void;
   foldSummary?: (payload: SseFoldSummaryEvent) => void;
   explainer?: (payload: SseExplainerEvent) => void;
-  stack?: (payload: StackPayload) => void;
   /** A layer of the stack finished augmenting on the stack's server
    *  (`pr`), or the stack document's generation ended. */
   stackStatus?: (payload: { pr?: number }) => void;
@@ -32,6 +31,10 @@ interface SseHandlers {
   commentDeleted?: (payload: SseCommentDeletedEvent) => void;
   listening?: (payload: SseListeningEvent) => void;
   pendingReview?: (payload: SsePendingReviewEvent) => void;
+  /** A refresh of this PR ended with its head where it was (ADR 0011). */
+  refreshed?: (payload: LayerRefreshed) => void;
+  /** The mount now holds the PR's run at a new head (ADR 0011). */
+  moved?: (payload: { run_id: string }) => void;
 }
 
 /** Subscribe to `<endpoint>/events`. Returns the EventSource so
@@ -78,7 +81,6 @@ function connect(endpoint: string, handlers: SseHandlers): EventSource | null {
   if (handlers.hunk) wireJson<SseHunkEvent>("hunk", handlers.hunk);
   if (handlers.foldSummary) wireJson<SseFoldSummaryEvent>("fold-summary", handlers.foldSummary);
   if (handlers.explainer) wireJson<SseExplainerEvent>("explainer", handlers.explainer);
-  if (handlers.stack) wireJson<StackPayload>("stack", handlers.stack);
   if (handlers.stackStatus) wireJson<{ pr?: number }>("stack-status", handlers.stackStatus);
   if (handlers.done) wireJson<SseDoneEvent>("done", handlers.done);
   if (handlers.consoleDelta) wireJson<SseConsoleDeltaEvent>("console-delta", handlers.consoleDelta);
@@ -90,6 +92,8 @@ function connect(endpoint: string, handlers: SseHandlers): EventSource | null {
   if (handlers.commentDeleted) wireJson<SseCommentDeletedEvent>("comment-deleted", handlers.commentDeleted);
   if (handlers.listening) wireJson<SseListeningEvent>("listening", handlers.listening);
   if (handlers.pendingReview) wireJson<SsePendingReviewEvent>("pending-review", handlers.pendingReview);
+  if (handlers.refreshed) wireJson<LayerRefreshed>("refreshed", handlers.refreshed);
+  if (handlers.moved) wireJson<{ run_id: string }>("moved", handlers.moved);
   return es;
 }
 

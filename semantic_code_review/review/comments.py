@@ -40,6 +40,9 @@ Delivery = Literal["draft", "sent", "delivered"]
 #: What one delivery of a comment carries.
 BatchState = Literal["new", "revised", "withdrawn", "reply"]
 
+#: The id prefix of a comment ingested from GitHub: `gh-<databaseId>`.
+_UPSTREAM_ID_PREFIX = "gh-"
+
 #: The author label a `claude` reply carries.
 CLAUDE_AUTHOR = "claude"
 
@@ -178,6 +181,17 @@ class Batch:
 
     batch_no: int
     entries: list[BatchEntry]
+
+
+@dataclasses.dataclass(frozen=True)
+class UpstreamMerge:
+    """What `CommentStore.merge_upstream` changed: the comments added and
+    updated, as they now stand, and the ids dropped.
+    """
+
+    added: list[Comment]
+    updated: list[Comment]
+    removed: list[str]
 
 
 class CommentStore:
@@ -373,6 +387,68 @@ class CommentStore:
             self._items[adopted.id] = adopted
             self._flush_locked()
             return adopted
+
+    def merge_upstream(self, fetched: list[Comment]) -> UpstreamMerge:
+        """Make the store's upstream comments agree with `fetched`, the
+        PR's review comments as GitHub lists them now (a refresh, ADR
+        0011). A comment the store lacks is added; one it holds as
+        upstream takes GitHub's copy, keeping the store's id; an
+        upstream comment GitHub no longer lists is dropped. A comment
+        the store holds as the reviewer's or Claude's is never written,
+        whatever GitHub lists under its id or node id.
+
+        A stored comment is matched by id, then by node id — a comment
+        submitted from here keeps its local id. A fetched comment with
+        no node id (thread metadata GitHub did not return) can only
+        match by id, so while any is missing, nothing held under a
+        local id is dropped.
+        """
+        with self._lock:
+            by_node = {c.node_id: c.id for c in self._items.values() if c.node_id}
+            complete = all(f.node_id for f in fetched)
+            # Fetched id -> the id the store holds that comment under.
+            held_as = {f.id: f.id if f.id in self._items else by_node.get(f.node_id or "", f.id) for f in fetched}
+            merge = UpstreamMerge(added=[], updated=[], removed=[])
+            for f in fetched:
+                cid = held_as[f.id]
+                held = self._items.get(cid)
+                if held is not None and held.source != "github":
+                    continue
+                data = f.model_dump()
+                data["id"] = cid
+                if f.in_reply_to_id is not None:
+                    data["in_reply_to_id"] = held_as.get(f.in_reply_to_id, f.in_reply_to_id)
+                if held is None:
+                    added = Comment.model_validate(data)
+                    self._items[cid] = added
+                    merge.added.append(added)
+                    continue
+                # A comment submitted from here keeps what only the store
+                # knows about it.
+                data.update({k: getattr(held, k) for k in ("derived_from", "deliveries", "batch_no", "delivery")})
+                if f.node_id is None:
+                    data.update({"node_id": held.node_id, "thread_id": held.thread_id})
+                taken = Comment.model_validate(data)
+                if taken != held:
+                    self._items[cid] = taken
+                    merge.updated.append(taken)
+            matched = set(held_as.values())
+            for c in list(self._items.values()):
+                if c.source != "github" or c.id in matched:
+                    continue
+                if complete or c.id.startswith(_UPSTREAM_ID_PREFIX):
+                    del self._items[c.id]
+                    merge.removed.append(c.id)
+            if merge.added or merge.updated or merge.removed:
+                self._flush_locked()
+            return merge
+
+    def reviewers(self) -> list[Comment]:
+        """Every comment that is the reviewer's own and not yet upstream:
+        drafts, sent and delivered ones, and withdrawn tombstones.
+        """
+        with self._lock:
+            return [c for c in self._ordered_locked() if c.source == "local"]
 
     def with_node_ids(self) -> list[Comment]:
         """Every local comment GitHub has been told about — delivered,

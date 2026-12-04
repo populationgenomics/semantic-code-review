@@ -367,6 +367,8 @@ class ReviewSession:
         self._submitted_url: str | None = None
         self._submitted_from: Literal["viewer", "github"] | None = None
         self._unanchored = 0
+        #: The PR's state as the last refresh read it; None until one has.
+        self._pr_state: str | None = None
         #: Known at construction, not at attach time: the viewer decides
         #: whether to mount the overview-mode button on its first
         #: /data.json, well before augmentation has finished.
@@ -431,6 +433,8 @@ class ReviewSession:
         }
         if self._github is not None:
             data["pending_review"] = self.pending_review_state()
+        if self._pr_state is not None:
+            data["pr"] = {**data["pr"], "state": self._pr_state}
         return data
 
     def close(self) -> None:
@@ -659,31 +663,95 @@ class ReviewSession:
         """
         if self._github is None:
             raise ReviewSessionError(409, "this review's counterpart is Claude")
-        try:
-            resumed = self._github.resume(self.store.node_index())
-        except github_graphql.GitHubRefused as e:
-            log.warning("could not look for a pending review: %s", e)
-            return
+        with self._github_lock:
+            try:
+                self._take_over_pending_locked()
+            except github_graphql.GitHubRefused as e:
+                log.warning("could not look for a pending review, or reconcile it: %s", e)
+
+    def _take_over_pending_locked(self) -> _Reconciled | None:
+        """Adopt the pending review's comments the store lacks, reclaim
+        the ones it holds as upstream, and reconcile what it believes
+        against GitHub (None when GitHub was told of nothing). Called
+        with the GitHub lock held.
+
+        Raises:
+            GitHubRefused: GitHub could not be asked.
+        """
+        assert self._github is not None
+        resumed = self._github.resume(self.store.node_index())
         if resumed is not None:
             for c in resumed.comments:
-                self.store.adopt(c)
+                self._publish_comment(self.store.adopt(c))
             for cid in resumed.reclaimed:
                 # A comment this run already holds as the reviewer's needs
                 # nothing; one the ingest recorded as upstream is theirs.
                 if self.store.get(cid).source == "github":
-                    self.store.reclaim(cid)
+                    self._publish_comment(self.store.reclaim(cid))
             self._unanchored = resumed.unanchored
             log.info(
                 "resumed the pending review: %d comment(s) adopted, %d without a line",
                 len(resumed.comments),
                 resumed.unanchored,
             )
-        if self.store.with_node_ids():
-            with self._github_lock:
-                try:
-                    self._reconcile_locked()
-                except github_graphql.GitHubRefused as e:
-                    log.warning("could not reconcile with GitHub: %s", e)
+        return self._reconcile_locked() if self.store.with_node_ids() else None
+
+    def refresh(self, fetched: list[comments.Comment], *, state: str) -> dict[str, Any]:
+        """Make the session agree with GitHub for a PR whose head has not
+        moved (ADR 0011): merge `fetched` — the PR's review comments as
+        listed now, placed at this run's head — into the store, take
+        over the pending review as at start, and record the PR's
+        `state`. The reviewer's own comments are written only by the
+        reconcile. Every tab is told what changed. Returns `state`, the
+        pending review's state, and `comments`: how many upstream
+        comments were added, updated and removed.
+
+        Raises:
+            ReviewSessionError: 409 — the counterpart is Claude.
+            GitHubRefused: 502 — the pending review could not be read;
+                the comment merge has landed.
+        """
+        if self._github is None:
+            raise ReviewSessionError(409, "this review's counterpart is Claude; there is nothing to refresh")
+        with self._github_lock:
+            merge = self.store.merge_upstream(fetched)
+            for c in [*merge.added, *merge.updated]:
+                self._publish_comment(c)
+            for cid in merge.removed:
+                self._publish("comment-deleted", {"id": cid})
+            self._take_over_pending_locked()
+            self._pr_state = state
+            pending = self.pending_review_state()
+        self._publish("pending-review", pending)
+        result = {
+            "moved": False,
+            "state": state,
+            "comments": {
+                "added": len(merge.added),
+                "updated": len(merge.updated),
+                "removed": len(merge.removed),
+            },
+            "pending_review": pending,
+        }
+        self._publish("refreshed", result, buffer=False)
+        return result
+
+    def reviewer_comments(self) -> list[dict[str, Any]]:
+        """The comments only this run holds or only the reviewer can see:
+        drafts, comments in the pending review, and withdrawals GitHub
+        has not been told of. What a moved head would leave behind.
+        """
+        return [
+            {
+                "id": c.id,
+                "file": c.file,
+                "side": c.side,
+                "line": c.line,
+                "body": c.body,
+                "delivery": "withdrawn" if c.withdrawn else c.delivery,
+            }
+            for c in self.store.reviewers()
+        ]
 
     def reconcile(self) -> dict[str, Any]:
         """Re-derive where every comment GitHub was told about stands, from

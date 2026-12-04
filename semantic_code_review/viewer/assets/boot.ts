@@ -17,6 +17,7 @@ import { FileTextCache } from "./file_text";
 import { LayoutDividers } from "./layout_dividers";
 import { Prefs } from "./prefs";
 import { Progress } from "./progress";
+import { Refresh } from "./refresh";
 import { Render } from "./render";
 import { SendBar } from "./send_bar";
 import { Sidebar } from "./sidebar";
@@ -81,6 +82,7 @@ async function boot(): Promise<void> {
     },
   });
   installCounterpartSurface(DATA);
+  if (DATA.counterpart === "github") installRefresh();
   // The sidebar's edge is the reader's in both modes, so its divider
   // belongs to the shell rather than to either pane's renderer.
   LayoutDividers.installSidebar();
@@ -172,6 +174,36 @@ if (document.querySelector('meta[name="scr-page"]')?.getAttribute("content") ===
     .catch(showBootError);
 }
 
+/** The refresh control (ADR 0011): this PR, re-read from GitHub. A
+ *  moved head leaves the mount holding a new run, so the page reloads
+ *  onto it; comments and the pending review arrive on the stream. */
+function installRefresh(): void {
+  const bar = document.querySelector(".pr-bar");
+  if (bar === null) throw new Error("page shell is missing .pr-bar");
+  Refresh.mount(bar, bar.querySelector(".mode-strip"), async () => {
+    const found = await Refresh.post<LayerRefreshed | LayerMoved>(`${SESSION_ENDPOINT}/refresh`);
+    if (found.moved) {
+      window.location.reload();
+      return { text: `The head moved to ${found.head_sha.slice(0, 8)}; opening its review…`, leaving: true };
+    }
+    return { text: Refresh.describeLayer(found) };
+  });
+}
+
+/** The PR's place and state, beside its title. */
+function paintPrMeta(pr: Partial<PRBlock>): void {
+  const metaEl = document.querySelector(".pr-title .pr-meta") as HTMLElement | null;
+  if (metaEl === null) return;
+  const bits: string[] = [];
+  if (pr.repo) bits.push(pr.repo);
+  if (pr.number != null) bits.push(`#${pr.number}`);
+  const base = (pr.base_sha || "").slice(0, 8);
+  const head = (pr.head_sha || "").slice(0, 8);
+  if (base && head) bits.push(`${base}..${head}`);
+  if (pr.state === "merged" || pr.state === "closed") bits.push(pr.state);
+  metaEl.textContent = bits.join(" · ");
+}
+
 function installPrHeader(data: ViewerData): void {
   const pr = data.pr || {} as PRBlock;
   const title = pr.title || "(untitled PR)";
@@ -185,15 +217,7 @@ function installPrHeader(data: ViewerData): void {
     if (metaEl) titleEl.insertBefore(txt, metaEl);
     else titleEl.appendChild(txt);
   }
-  if (metaEl) {
-    const bits: string[] = [];
-    if (pr.repo) bits.push(pr.repo);
-    if (pr.number != null) bits.push(`#${pr.number}`);
-    const base = (pr.base_sha || "").slice(0, 8);
-    const head = (pr.head_sha || "").slice(0, 8);
-    if (base && head) bits.push(`${base}..${head}`);
-    metaEl.textContent = bits.join(" · ");
-  }
+  paintPrMeta(pr);
   // The title truncates to make room for the bar's controls; the
   // tooltip is where the rest of it is read.
   if (titleEl) titleEl.title = (titleEl.textContent || "").trim();
@@ -271,8 +295,6 @@ function installSessionEvents(): void {
     foldSummary: (payload) => applyFoldSummary(payload),
     // Another tab pressed the button; adopt what it paid for.
     explainer: (payload) => Explainer.onEvent(payload),
-    // A stack guide generated from this or any other layer's tab.
-    stack: (payload) => Stack.onEvent(payload),
     // A layer's review or the guide's generation moved: the rail's too.
     stackStatus: () => void Stack.load(),
     // Console stream (Slice 2): the worker fans deltas/tool-activity
@@ -295,6 +317,13 @@ function installSessionEvents(): void {
     // PR mode: what GitHub does not hold as it stands, and the review
     // once submitted.
     pendingReview: (payload) => SendBar.setPendingReview(payload),
+    // A refresh from any tab: the PR's state may have changed.
+    refreshed: (payload) => {
+      DATA.pr.state = payload.state;
+      paintPrMeta(DATA.pr);
+    },
+    // The mount holds this PR's run at a new head; this page is of the old one.
+    moved: () => window.location.reload(),
   });
 }
 
