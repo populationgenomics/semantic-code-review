@@ -99,7 +99,32 @@ function _deliveryOf(c: ReviewerComment): Delivery {
 }
 
 function _isDraft(c: ReviewerComment): boolean {
-  return !_isIngested(c) && _deliveryOf(c) === "draft";
+  return !_isIngested(c) && _deliveryOf(c) === "draft" && c.unplaced !== true;
+}
+
+/** Give an unplaced comment a line (ADR 0012); its replies go with it.
+ *  Resolves with the server's refusal, or null. */
+async function place(id: string, file: string, side: "old" | "new", line: number): Promise<string | null> {
+  const refusal = await _store.place(id, file, side, line);
+  if (refusal === null) {
+    renderAll();
+    _onChange?.();
+  }
+  return refusal;
+}
+
+/** Delete a comment from outside its row (the palette). */
+async function remove(id: string): Promise<void> {
+  await _store.delete(id);
+  _onChange?.();
+}
+
+/** Replace a comment's text from outside its row (the palette). */
+async function saveBody(id: string, body: string): Promise<void> {
+  const c = _store.getAll().find((x) => x.id === id);
+  if (!c) return;
+  await _store.save({ ...c, body });
+  _onChange?.();
 }
 
 /** How many drafts await a Send — the count beside *Send all*. */
@@ -342,8 +367,10 @@ function promote(opts: {
  *  to head_sha this is the post-propagation `head_line`; for everything
  *  else it's the comment's original `line`. Returns null when the
  *  anchor can't be placed at any head row (file_gone /
- *  commit_unavailable) — those comments are skipped during render. */
+ *  commit_unavailable) and for a comment carried from an earlier head
+ *  with no line here (the palette shows those) — skipped during render. */
 function _displayLine(c: ReviewerComment): number | null {
+  if (c.unplaced === true) return null;
   if (c.anchor_status === "file_gone" || c.anchor_status === "commit_unavailable") {
     return null;
   }
@@ -599,6 +626,8 @@ function _buildThreads(comments: ReviewerComment[]): Thread[] {
 // --- Per-entry chrome --------------------------------------------------
 
 function _anchorChipText(c: ReviewerComment): string | null {
+  // Carried from an earlier head and placed by its line's text (ADR 0012).
+  if (c.origin && c.unplaced !== true) return `moved from line ${c.origin.line}`;
   switch (c.anchor_status) {
     case "shifted":
       return `was line ${c.line}`;
@@ -635,8 +664,8 @@ function _buildEntryHeader(c: ReviewerComment, isRoot: boolean): HTMLElement | n
   } else if (c.author) {
     header.appendChild(_el("span", "comment-author", `@${c.author}`));
   }
-  if (chipText && c.anchor_status) {
-    const chip = _el("span", `comment-anchor-chip chip-${c.anchor_status}`, chipText);
+  if (chipText) {
+    const chip = _el("span", `comment-anchor-chip chip-${c.anchor_status ?? "moved"}`, chipText);
     header.appendChild(chip);
   }
   if (c.html_url) {
@@ -989,4 +1018,7 @@ export const Comments = {
   pendingSummaries,
   onRemote,
   onRemoved,
+  place,
+  remove,
+  saveBody,
 };

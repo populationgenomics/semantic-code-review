@@ -158,5 +158,20 @@ function describeStack(found: StackRefreshed): string {
   return found.can_generate ? "The stack changed; rewriting its guide…" : `The stack changed · ${_checked()}`;
 }
 
-export const Refresh = { mount, post, describeLayer, describeStack };
+/** The sentence for a page that opened on a head a refresh moved to:
+ *  what became of the reviewer's comments (ADR 0012). Null when there
+ *  were none. */
+function describeCarried(carried: { placed: number; unplaced: number }): string | null {
+  const parts: string[] = [];
+  if (carried.placed > 0) parts.push(`${carried.placed} comment${carried.placed === 1 ? "" : "s"} moved with the code`);
+  if (carried.unplaced > 0) parts.push(`${carried.unplaced} to place`);
+  return parts.length > 0 ? `New head · ${parts.join(", ")}` : null;
+}
+
+/** Say something beside the button without a refresh having run. */
+function say(text: string): void {
+  _say(text, false);
+}
+
+export const Refresh = { mount, post, say, describeLayer, describeStack, describeCarried };
 export type { RefreshFound };

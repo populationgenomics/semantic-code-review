@@ -15,6 +15,7 @@ import { DebugDrawer } from "./debug_drawer";
 import { Explainer } from "./explainer";
 import { FileTextCache } from "./file_text";
 import { LayoutDividers } from "./layout_dividers";
+import { Palette } from "./palette";
 import { Prefs } from "./prefs";
 import { Progress } from "./progress";
 import { Refresh } from "./refresh";
@@ -79,9 +80,11 @@ async function boot(): Promise<void> {
       Sidebar.refreshFileCommentCounts();
       Render.refreshCommentManifests();
       SendBar.refresh();
+      Palette.refresh();
     },
   });
   installCounterpartSurface(DATA);
+  installPalette();
   if (DATA.counterpart === "github") installRefresh();
   // The sidebar's edge is the reader's in both modes, so its divider
   // belongs to the shell rather than to either pane's renderer.
@@ -183,11 +186,19 @@ function installRefresh(): void {
   Refresh.mount(bar, bar.querySelector(".mode-strip"), async () => {
     const found = await Refresh.post<LayerRefreshed | LayerMoved>(`${SESSION_ENDPOINT}/refresh`);
     if (found.moved) {
+      // The new page has nowhere to say this once it has loaded.
+      sessionStorage.setItem("scr-carried", JSON.stringify({ placed: found.placed, unplaced: found.unplaced }));
       window.location.reload();
       return { text: `The head moved to ${found.head_sha.slice(0, 8)}; opening its review…`, leaving: true };
     }
     return { text: Refresh.describeLayer(found) };
   });
+  const carried = sessionStorage.getItem("scr-carried");
+  if (carried !== null) {
+    sessionStorage.removeItem("scr-carried");
+    const text = Refresh.describeCarried(JSON.parse(carried));
+    if (text !== null) Refresh.say(text);
+  }
 }
 
 /** The PR's place and state, beside its title. */
@@ -244,7 +255,26 @@ function installCounterpartSurface(data: ViewerData): void {
     sendAll: () => Comments.sendAll(),
     retry: () => Comments.retry(),
     reconcile: () => Comments.reconcile(),
-    submit: (event, body) => Comments.submit(event, body),
+    submit: async (event, body) => {
+      const outcome = await Comments.submit(event, body);
+      // Refused over comments with no line here: show them.
+      if (!outcome.ok && Palette.count() > 0) Palette.open();
+      return outcome;
+    },
+  });
+}
+
+/** The palette (ADR 0012), after the send bar so its button ends the bar. */
+function installPalette(): void {
+  const bar = document.querySelector(".pr-bar");
+  const app = document.getElementById("app");
+  if (bar === null || app === null) throw new Error("page shell is missing .pr-bar or #app");
+  Palette.install(bar, app, {
+    comments: () => Comments.getAll(),
+    files: () => DATA.files.map((f) => f.path),
+    place: (id, file, side, line) => Comments.place(id, file, side, line),
+    remove: (id) => Comments.remove(id),
+    saveBody: (id, body) => Comments.saveBody(id, body),
   });
 }
 

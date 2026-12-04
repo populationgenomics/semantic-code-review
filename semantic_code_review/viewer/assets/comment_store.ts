@@ -61,6 +61,10 @@ export interface CommentStore {
    *  server's refusal text, or null when it landed. */
   resolve(id: string, resolved: boolean): Promise<string | null>;
 
+  /** Give an unplaced comment a line (ADR 0012). Resolves with the
+   *  server's refusal text, or null when it landed. */
+  place(id: string, file: string, side: "old" | "new", line: number): Promise<string | null>;
+
   /** Take a comment as the server states it (an SSE frame). */
   apply(c: ReviewerComment): void;
 
@@ -187,6 +191,24 @@ export function makeServerStore(endpoint: string): CommentStore {
       return (await errorOf(r, "the review server is unreachable")).error;
     },
 
+    async place(id: string, file: string, side: "old" | "new", line: number): Promise<string | null> {
+      let r: Response | null = null;
+      try {
+        r = await post(`/comments/${encodeURIComponent(id)}/place`, { file, side, line });
+      } catch (_) {
+        r = null;
+      }
+      if (!r || !r.ok) return (await errorOf(r, "the review server is unreachable")).error;
+      const placed = await r.json() as { comment_ids: string[] };
+      // The frames follow; until they do, the cards are gone and the
+      // comments stand where they were put.
+      for (const cid of placed.comment_ids) {
+        const c = dict[cid];
+        if (c) dict[cid] = { ...c, file, side, line, unplaced: false, origin: null, head_line: null, anchor_status: null };
+      }
+      return null;
+    },
+
     apply(c: ReviewerComment): void {
       dict[c.id] = c;
     },
@@ -225,6 +247,13 @@ export function makeNoopStore(): CommentStore {
       if (!c) return Promise.resolve(null);
       dict[id] = { ...c, delivery: "sent" };
       return Promise.resolve(dict[id]);
+    },
+
+    place(id: string, file: string, side: "old" | "new", line: number): Promise<string | null> {
+      const c = dict[id];
+      if (!c) return Promise.resolve("no such comment");
+      dict[id] = { ...c, file, side, line, unplaced: false, origin: null };
+      return Promise.resolve(null);
     },
 
     sendAll(): Promise<string[]> {

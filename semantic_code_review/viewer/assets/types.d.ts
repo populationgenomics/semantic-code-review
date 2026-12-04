@@ -533,6 +533,10 @@ interface LayerMoved {
   moved: true;
   head_sha: string;
   run_id: string;
+  /** The reviewer's comment threads carried to the new head: placed by
+   *  their lines' text, and left for the palette (ADR 0012). */
+  placed: number;
+  unplaced: number;
 }
 
 /** `GET /stack`. */
@@ -630,7 +634,22 @@ interface FoldSummaryResponse extends SseFoldSummaryEvent {}
  *  Named ReviewerComment rather than Comment because lib.dom's
  *  `Comment` interface (a Node subtype) is in the global namespace
  *  and the unqualified name would shadow / be shadowed by it. */
+/** Where a comment was written, kept when it is carried to another
+ *  head (ADR 0012): `lines[index]` is the commented line. */
+interface CommentOrigin {
+  run_id: string;
+  line: number;
+  lines: string[];
+  index: number;
+}
+
 interface ReviewerComment {
+  /** Carried from an earlier head and placed by its line's text; null
+   *  once the reviewer has edited or placed it (ADR 0012). */
+  origin?: CommentOrigin | null;
+  /** Carried from an earlier head with no line at this one: in the
+   *  palette, not the diff; never sent. */
+  unplaced?: boolean;
   id: string;
   file: string;
   side: "old" | "new";
