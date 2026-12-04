@@ -183,8 +183,8 @@ store method and fans the changed comments out (`comment`,
 sessions and holds no review state of its own: a route decodes the
 request, calls one session operation, and turns the result — or the
 failure — into a response. Each session is mounted at a path prefix with
-its own SSE channel: a single-run server's at the root, a stack server's
-layers at `/pr/<n>` (ADR 0010). The server process keeps serving the build it started from,
+its own SSE channel: a local review's at the root of a single-run
+server, a PR's at `/pr/<n>` (ADR 0010). The server process keeps serving the build it started from,
 so it records that build in `server.json` and a later `scr review` /
 `scr pr` reuses it only when the build matches, stopping it otherwise
 (`review/servers.py`; `scr runs` manages the processes directly).
@@ -968,24 +968,31 @@ when the stack no longer matches, and a `format`: a file of another
 format is not read. Each layer has a one-line `summary` for the stack
 rail.
 
-A stacked PR is served by its stack's server (`review/stack_server.py`):
-one process, a session per layer opened, mounted at `/pr/<n>`, each
-augmented on its own thread when opened. Its root is the stack page
-(`stack.html`, `viewer/assets/stack_page.ts`), with an SSE channel of
-its own at `/events`. Its record is
+Every PR is served by one kind of server (`review/stack_server.py`):
+one process, a session per PR opened, mounted at `/pr/<n>`, each
+augmented on its own thread when opened. A stacked PR's is its stack's:
+its root is the stack page (`stack.html`,
+`viewer/assets/stack_page.ts`), with an SSE channel of its own at
+`/events`, and its record is
 `<runs-root>/stacks/<owner>-<repo>-stack<n>.server.json`, its log beside
-it. `scr pr` on a layer reuses that server
-(`servers.ensure_stack_layer`: `POST /stack/open/<n>` to it) or starts
-one with the layer open (`--serve-run`); `scr pr` on the stack's number
-reuses it or starts one with no layer open (`servers.ensure_stack`,
-`--serve-stack <n>`) and lands on the stack page. The server starts
+it. A PR outside any stack has the same server with one mount and no
+stack: no rail, no stack routes, its root redirects to the PR, and its
+record is `<runs-root>/stacks/<owner>-<repo>-pr<n>.server.json` —
+outside the run directory, because the server outlives the run of one
+head. `scr pr` on a PR reuses its server (`servers.ensure_pr`:
+`POST /open/<n>` to it, then `POST <mount>/refresh` when it holds the PR
+at another head) or starts one with the run open (`--serve-run`);
+`scr pr` on a stack's number reuses the stack's server or starts one
+with no layer open (`servers.ensure_stack`, `--serve-stack <n>`) and
+lands on the stack page. The server starts
 generating the document when it starts, if it is missing or stale
 (`StackService.start_generation`); it does not regenerate by itself
 after that. Its root serves `GET /stack` (the layers with each one's
 review status — `reviewed`, `processing`, `open`, `reviewed-earlier`,
 `not-opened` — the document, and whether it is stale, `generating`, or
-failed with `error`), `POST /stack/refresh` and
-`POST /stack/open/<n>`, all through `StackService` (`review/stack.py`).
+failed with `error`) and `POST /stack/refresh`,
+all through `StackService` (`review/stack.py`); `POST /open/<n>` mounts a
+PR (`StackServer.open_pr`).
 The stack-wide SSE frame (`stack-status`) goes to every channel
 unbuffered: a tab fetches the stack fresh on load.
 
@@ -999,13 +1006,12 @@ layer is re-reviewed. `POST <mount>/refresh` (`review/refresh.py`,
 (`CommentStore.merge_upstream` — upstream comments added, updated,
 dropped; the reviewer's own never written), takes over the pending
 review as at start, records the state, and publishes `refreshed`; no
-tokens. Head moved: on a stack's server a run at the new head is
-mounted at the same prefix (`StackService.reopen_layer`,
-`StackServer.replace_run`) and the old session's tabs get `moved` and
+tokens. Head moved: a run at the new head is mounted at the same prefix
+(`StackServer.replace_run`) and the old session's tabs get `moved` and
 reload; it is refused while the old head is still augmenting or the old
 session holds the reviewer's own comments (the 409 lists them as
-`blocking`). A single-run server does not replace its mount: a moved
-head is refused with "run `scr pr` again".
+`blocking`). `scr review` has no refresh: its subject is the working
+tree.
 
 Every page of a stack's server shows one subject, the stack or one
 layer, and carries the stack rail (`viewer/assets/stack.ts`) as the

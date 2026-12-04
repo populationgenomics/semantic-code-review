@@ -236,10 +236,10 @@ The three commands you'll actually use:
   **Refresh** in the top bar re-reads the page's subject from GitHub:
   on a PR, other people's new and edited comments, your pending review
   and whether it has merged, at no token cost; on the stack page, the
-  layers, rewriting the guide only if the stack changed. In a stack, a
-  layer whose head moved is reviewed again at the new head in the same
-  tab, once you have no drafts or pending comments on the old one; an
-  unstacked PR whose head moved asks you to run `scr pr` again.
+  layers, rewriting the guide only if the stack changed. A PR whose
+  head moved is reviewed again at the new head in the same tab, once
+  you have no drafts or pending comments on the old one; running
+  `scr pr` on it again does the same.
   Returns at once with the viewer's URL and the run id, like
   `scr review`; the server keeps running until the tab has been closed
   for the idle period. Needs the `gh` CLI on `PATH` and authenticated.
