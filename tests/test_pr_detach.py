@@ -149,7 +149,7 @@ def test_scr_pr_reuses_a_live_server(fake_gh: Path, tmp_path: Path, capsys) -> N
     assert _run_pr(runs_root, idle_timeout=3) == 0
 
     captured = capsys.readouterr()
-    assert "scr pr: a server already holds this run" in captured.err
+    assert "scr pr: a server already has #7 open" in captured.err
     assert stream.read_server_info(paths.RunDir(runs_root / "o-r-pr7-abc12345")) == first
     _wait_until(lambda: not (runs_root / "o-r-pr7-abc12345" / "server.json").exists(), what="idle shutdown", timeout=15)
 

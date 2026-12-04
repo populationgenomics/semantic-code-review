@@ -1,14 +1,20 @@
-"""A GitHub stack's review server (ADR 0010): one process, a session per
-layer opened.
+"""A PR's review server (ADR 0010): one process, a session per PR
+opened, each mounted at `/pr/<n>`.
 
-`scr pr` on a stacked PR or a stack number starts this (or reaches a
-running one) instead of a single-run server. It serves the stack page
-and the stack routes at its root, starts the stack document's generation
-when it starts, mounts each layer the reviewer opens at `/pr/<n>`, and
-augments that layer on a thread of its own. Its record is `stack.server_record_path`; each
-mounted layer's run directory also gets a `server.json` naming the
-layer's mount, so `--wait`, `scr comment` and `scr runs` reach a layer
-as they reach any run. Every record is removed when the server stops.
+`scr pr` starts this, or reaches a running one. For a stack it serves
+the stack page and the stack routes at its root, starts the stack
+document's generation when it starts, and mounts each layer the
+reviewer opens. For a PR outside any stack it is the same server with
+one mount and no stack: its root redirects to that PR. Either way a
+mounted PR is augmented on a thread of its own, and a refresh that
+finds its head moved replaces the mount with a run at the new head (ADR
+0011).
+
+The server's record is `stack.server_record_path` or
+`stack.pr_server_record_path`; each mounted run's directory also gets a
+`server.json` naming its mount, so `--wait`, `scr comment` and `scr
+runs` reach it as they reach any run. Every record is removed when the
+server stops.
 """
 
 from __future__ import annotations
@@ -25,11 +31,11 @@ import threading
 import webbrowser
 from collections.abc import Callable, Sequence
 
-from .. import paths
+from .. import git_ops, paths
 from ..augment import stack_doc_schema
 from ..augment.prompts import PROMPT_VERSION
 from ..cache.store import CacheStore
-from ..fetch import github_stack
+from ..fetch import github_stack, materialize_github_pr_run
 from ..viewer.build_json import build_pending_viewer_json
 from . import identity, pending_review, refresh, runner, servers
 from . import stack as stack_routes
@@ -44,38 +50,59 @@ ConfigFor = Callable[[paths.RunDir], ReviewConfig]
 
 
 class StackServer:
-    """The server process for one stack: the `ReviewServer` with its
-    stack routes, and the layers mounted on it.
+    """The server process for one stack, or for one PR outside any
+    stack: the `ReviewServer`, the stack routes when there is a stack,
+    and the PRs mounted on it.
 
     Server-wide settings (port, idle timeout, backend, augmentation on
-    or off) come from `cfg`; each layer's review settings from
-    `config_for` on that layer's run.
+    or off) come from `cfg`; each PR's review settings from
+    `config_for` on that PR's run.
     """
 
     def __init__(
         self,
         *,
         repo: str,
-        stack_number: int,
+        stack_number: int | None,
         runs_root: pathlib.Path,
         cfg: ReviewConfig,
         config_for: ConfigFor,
         argv: Sequence[str],
+        pr_number: int | None = None,
     ) -> None:
+        """`stack_number` for a stack's server; `pr_number` for the
+        server of a PR outside any stack.
+
+        Raises:
+            ValueError: not exactly one of the two is given.
+        """
+        if (stack_number is None) == (pr_number is None):
+            raise ValueError("a server is a stack's or one PR's")
+        self._repo = repo
+        self._runs_root = runs_root
+        self._pr_number = pr_number
         self._cfg = cfg
         self._config_for = config_for
         self._argv = list(argv)
         self._lock = threading.Lock()
+        # Opening materialises a run; one at a time, so two requests for
+        # the same PR mount it once.
+        self._opening = threading.Lock()
         self._processing: set[int] = set()
         self._records: list[pathlib.Path] = []
-        self.record = stack_routes.server_record_path(runs_root, repo, stack_number)
-        self.service = stack_routes.StackService(
-            repo=repo,
-            stack_number=stack_number,
-            runs_root=runs_root,
-            host=self,
-            generate=_stack_generator(cfg, _trace_path(runs_root, repo, stack_number)) if cfg.augment else None,
-        )
+        self.service: stack_routes.StackService | None = None
+        if stack_number is not None:
+            self.record = stack_routes.server_record_path(runs_root, repo, stack_number)
+            self.service = stack_routes.StackService(
+                repo=repo,
+                stack_number=stack_number,
+                runs_root=runs_root,
+                host=self,
+                generate=_stack_generator(cfg, _trace_path(runs_root, repo, stack_number)) if cfg.augment else None,
+            )
+        else:
+            assert pr_number is not None
+            self.record = stack_routes.pr_server_record_path(runs_root, repo, pr_number)
         self.srv = ReviewServer(
             counterpart="github",
             argv=self._argv,
@@ -83,7 +110,61 @@ class StackServer:
             debug=cfg.debug,
             stack=self.service,
             refresher=refresh.LayerRefresher(follow=self._follow, processing=self._prefix_processing),
+            opener=self.open_pr,
         )
+
+    def describe(self) -> str:
+        """The server's subject, for a log line."""
+        if self.service is not None:
+            return f"stack #{self.service.stack_number}"
+        return f"#{self._pr_number}"
+
+    # --- opening a PR -------------------------------------------------------
+
+    def open_pr(self, pr_number: int) -> dict[str, object]:
+        """`POST /open/<n>`: mount PR `pr_number` — materialising its run
+        at its current head and starting its augmentation — unless it is
+        mounted, and answer with its mount `path` and the `run_id` the
+        mount holds. A PR mounted at an earlier head stays there:
+        refresh is what follows a head (ADR 0011).
+
+        Raises:
+            StackError: 404 when the PR is not this server's (not a
+                layer of its stack, or not its one PR); 502 when GitHub
+                cannot be asked.
+        """
+        prefix = stack_routes.mount_prefix(pr_number)
+        with self._opening:
+            session = self.srv.mounted(prefix)
+            if session is None:
+                if self.service is not None:
+                    self.service.require_layer(pr_number)
+                elif pr_number != self._pr_number:
+                    raise stack_routes.StackError(404, f"this server reviews #{self._pr_number}, not #{pr_number}")
+                self.open_run(self._materialize(pr_number))
+                session = self.srv.mounted(prefix)
+                assert session is not None
+        return {"pr": pr_number, "path": prefix, "run_id": session.run_dir.slug}
+
+    def _materialize(self, pr_number: int) -> paths.RunDir:
+        try:
+            return materialize_github_pr_run(f"https://github.com/{self._repo}/pull/{pr_number}", self._runs_root)
+        except git_ops.GhError as e:
+            raise stack_routes.StackError(502, f"could not fetch #{pr_number}: {e}") from e
+
+    def _follow(self, _prefix: str, session: ReviewSession) -> str:
+        """`refresh.Follow`: the mounted PR's run at its current head, in
+        place of `session`.
+        """
+        meta = json.loads(session.run_dir.meta.read_text(encoding="utf-8"))
+        with self._opening:
+            run_dir = self._materialize(int(meta["number"]))
+            self.replace_run(run_dir)
+        return run_dir.slug
+
+    def _prefix_processing(self, prefix: str) -> bool:
+        with self._lock:
+            return any(stack_routes.mount_prefix(n) == prefix for n in self._processing)
 
     # --- stack_routes.LayerHost ------------------------------------------
 
@@ -124,14 +205,6 @@ class StackServer:
         self.srv.retire(old, run_id=run_dir.slug)
         self.srv.publish_all("stack-status", {"pr": int(meta["number"])})
         return prefix
-
-    def _follow(self, _prefix: str, session: ReviewSession) -> str:
-        meta = json.loads(session.run_dir.meta.read_text(encoding="utf-8"))
-        return self.service.reopen_layer(int(meta["number"]))
-
-    def _prefix_processing(self, prefix: str) -> bool:
-        with self._lock:
-            return any(stack_routes.mount_prefix(n) == prefix for n in self._processing)
 
     def open_run(self, run_dir: paths.RunDir) -> str:
         """Mount `run_dir`'s session, record it, and start its
@@ -212,7 +285,7 @@ class StackServer:
         every page is told when the generation ends. Nothing to do
         without an LLM backend.
         """
-        if not self._cfg.augment:
+        if not self._cfg.augment or self.service is None:
             return
         self.service.start_generation(lambda: self.srv.publish_all("stack-status", {}))
 
@@ -228,7 +301,7 @@ class StackServer:
 def serve_stack(
     *,
     repo: str,
-    stack_number: int,
+    stack_number: int | None,
     runs_root: pathlib.Path,
     cfg: ReviewConfig,
     config_for: ConfigFor,
@@ -236,22 +309,31 @@ def serve_stack(
     layer: paths.RunDir | None = None,
     on_ready: Callable[[str], None] | None = None,
 ) -> int:
-    """Serve stack `stack_number` of `repo` until the tabs of every page
-    have been gone for the idle period: what `scr pr --serve-stack` runs,
-    and `scr pr --serve-run` for a stacked PR. With `layer`, that layer's
-    run is open from the start and is where the browser lands; without,
-    the stack page.
+    """Serve stack `stack_number` of `repo` — or, with None, the one PR
+    `layer` is a run of — until the tabs of every page have been gone
+    for the idle period: what `scr pr --serve-stack` and `scr pr
+    --serve-run` run. With `layer`, that run is open from the start and
+    is where the browser lands; without, the stack page.
 
     `cfg` gives the server-wide settings. `argv` is the serving process's
-    own arguments; each layer's record holds it retargeted at that layer
-    (`servers.argv_serving`), so `scr runs restart <layer run>` brings
-    the server back with that layer open. `on_ready` runs with the
-    landing URL once the server answers.
+    own arguments; each mounted run's record holds it retargeted at that
+    run (`servers.argv_serving`), so `scr runs restart <run>` brings the
+    server back with it open. `on_ready` runs with the landing URL once
+    the server answers.
+
+    Raises:
+        ValueError: neither a stack nor a run to serve.
     """
+    pr_number = None
+    if stack_number is None:
+        if layer is None:
+            raise ValueError("a server with no stack serves a PR's run")
+        pr_number = int(json.loads(layer.meta.read_text(encoding="utf-8"))["number"])
     signal.signal(signal.SIGTERM, runner.exit_on_sigterm)
     server = StackServer(
         repo=repo,
         stack_number=stack_number,
+        pr_number=pr_number,
         runs_root=runs_root,
         cfg=cfg,
         config_for=config_for,
@@ -264,7 +346,7 @@ def serve_stack(
         runner.write_record(server.record, srv.info)
         server.start_guide()
         url = srv.url() + (server.open_run(layer) if layer is not None else "/")
-        sys.stderr.write(f"scr pr: stack #{stack_number} listening on {srv.url()}\n")
+        sys.stderr.write(f"scr pr: {server.describe()} listening on {srv.url()}\n")
         sys.stderr.flush()
         if on_ready is not None:
             on_ready(url)
@@ -285,18 +367,12 @@ def serve_stack(
 
 
 def serve_layer(run_dir: paths.RunDir, config_for: ConfigFor, *, argv: Sequence[str]) -> int:
-    """`serve_stack` for the stack `run_dir` is a layer of, with that
-    layer open.
-
-    Raises:
-        ValueError: `run_dir` is not a layer of a stack.
+    """`serve_stack` with `run_dir` open: on its stack's server when it
+    is a layer of one, else on a server of that PR alone.
     """
-    stack_number = stack_routes.stack_number_of_run(run_dir)
-    if stack_number is None:
-        raise ValueError(f"{run_dir.slug} is not in a GitHub stack")
     return serve_stack(
         repo=stack_routes.repo_of_run(run_dir),
-        stack_number=stack_number,
+        stack_number=stack_routes.stack_number_of_run(run_dir),
         runs_root=run_dir.path.parent,
         cfg=config_for(run_dir),
         config_for=config_for,
@@ -305,30 +381,49 @@ def serve_layer(run_dir: paths.RunDir, config_for: ConfigFor, *, argv: Sequence[
     )
 
 
+def record_for(
+    runs_root: pathlib.Path, repo: str, stack_number: int | None, layer: paths.RunDir | None
+) -> pathlib.Path:
+    """The record of the server that serves `stack_number`, or — with
+    None — the PR `layer` is a run of.
+
+    Raises:
+        ValueError: neither a stack nor a run.
+    """
+    if stack_number is not None:
+        return stack_routes.server_record_path(runs_root, repo, stack_number)
+    if layer is None:
+        raise ValueError("a server with no stack serves a PR's run")
+    number = int(json.loads(layer.meta.read_text(encoding="utf-8"))["number"])
+    return stack_routes.pr_server_record_path(runs_root, repo, number)
+
+
 def serve_stack_foreground(
     *,
     repo: str,
-    stack_number: int,
+    stack_number: int | None,
     cfg: ReviewConfig,
     config_for: ConfigFor,
     argv: Sequence[str],
     layer: paths.RunDir | None = None,
 ) -> int:
-    """`scr pr --foreground` on a stacked PR or a stack number: serve the
-    stack in this process, stopping any server already holding it,
+    """`scr pr --foreground`: serve the stack, or the one PR `layer` is
+    a run of, in this process, stopping any server already holding it,
     whatever its build. Stdout begins with the `viewer:` line, and the
-    `run_id:` line when a layer is open.
+    `run_id:` line when a run is open.
     """
     runs_root = cfg.runs_root
-    record = stack_routes.server_record_path(runs_root, repo, stack_number)
+    record = record_for(runs_root, repo, stack_number, layer)
     this = identity.this_build()
-    servers.clear_record(record, this=this, program="scr pr", err=sys.stderr, reuse=False, holds="this stack")
+    holds = "this stack" if stack_number is not None else "this PR"
+    servers.clear_record(record, this=this, program="scr pr", err=sys.stderr, reuse=False, holds=holds)
     args = [a for a in argv if a != runner.FOREGROUND_FLAG]
     if layer is not None:
         servers.clear_for(layer, this=this, program="scr pr", err=sys.stderr, reuse=False)
         record_argv = runner.serve_argv(args, cfg, layer)
         on_ready: Callable[[str], None] = functools.partial(runner.print_run_id, layer)
     else:
+        assert stack_number is not None  # record_for refused otherwise
         record_argv = stack_argv(args, cfg, stack_number)
         on_ready = print_stack_url
     try:
@@ -391,6 +486,7 @@ def _stack_generator(cfg: ReviewConfig, trace_path: pathlib.Path) -> stack_route
 __all__ = [
     "StackServer",
     "print_stack_url",
+    "record_for",
     "serve_layer",
     "serve_stack",
     "serve_stack_foreground",

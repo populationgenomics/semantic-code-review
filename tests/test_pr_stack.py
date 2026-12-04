@@ -133,12 +133,12 @@ def test_a_stacked_pr_is_served_on_its_stacks_server(tmp_path, monkeypatch, caps
 
     def ensure(rd, number, record, argv, *, program):
         asked.update(run_dir=rd, number=number, record=record, argv=argv)
-        return servers.LayerServed(url="http://127.0.0.1:1/pr/5", opened_on_running=opened_on_running)
+        return servers.PrServed(url="http://127.0.0.1:1/pr/5", run_id=rd.slug, opened_on_running=opened_on_running)
 
     opened: list[str] = []
-    monkeypatch.setattr(servers, "ensure_stack_layer", ensure)
+    monkeypatch.setattr(servers, "ensure_pr", ensure)
     monkeypatch.setattr(pr_flow.webbrowser, "open", opened.append)
-    assert pr_flow._serve_layer(run_dir, 5, opts, cfg, argv=["pr", "o/r", "5"], foreground=False) == 0
+    assert pr_flow._serve_pr(run_dir, 5, opts, cfg, argv=["pr", "o/r", "5"], foreground=False) == 0
     assert asked["record"] == tmp_path / "stacks" / "o-r-stack9.server.json"
     assert asked["argv"][-2:] == [servers.SERVE_RUN_FLAG, run_dir.slug]
     assert capsys.readouterr().out == f"viewer: http://127.0.0.1:1/pr/5\nrun_id: {run_dir.slug}\n"
@@ -153,3 +153,34 @@ def test_a_stacked_run_serves_its_stack(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(pr_flow.stack_server, "serve_layer", lambda rd, _cf, *, argv: served.append((rd, argv)) or 0)
     assert pr_flow.serve_pr_run(run_dir, lambda _rd: ReviewConfig(augment=False), argv=()) == 0
     assert served == [(run_dir, ())]
+
+
+def test_a_pr_outside_any_stack_is_served_on_a_server_of_its_own(tmp_path, monkeypatch, capsys) -> None:
+    run_dir = paths.RunDir(tmp_path / "o-r-pr5-aaaaaaaa").create()
+    meta = {"number": 5, "url": "https://github.com/o/r/pull/5", "headRefOid": "a" * 40}
+    run_dir.meta.write_text(json.dumps(meta), encoding="utf-8")
+    cfg = ReviewConfig(runs_root=tmp_path, augment=False, open_browser=False)
+    asked: dict = {}
+
+    def ensure(rd, number, record, argv, *, program):
+        asked.update(record=record, argv=argv)
+        # The server holds the PR at an earlier head and could not follow.
+        return servers.PrServed(url="http://127.0.0.1:1/pr/5", run_id="o-r-pr5-00000000", opened_on_running=True)
+
+    monkeypatch.setattr(servers, "ensure_pr", ensure)
+    assert pr_flow._serve_pr(run_dir, 5, _opts(tmp_path, 5, cfg), cfg, argv=["pr", "o/r", "5"], foreground=False) == 0
+    assert asked["record"] == tmp_path / "stacks" / "o-r-pr5.server.json"
+    assert asked["argv"][-2:] == [servers.SERVE_RUN_FLAG, run_dir.slug]
+    # The run id is the one the viewer shows.
+    assert capsys.readouterr().out == "viewer: http://127.0.0.1:1/pr/5\nrun_id: o-r-pr5-00000000\n"
+
+
+def test_an_unstacked_run_serves_a_server_of_its_pr(tmp_path, monkeypatch) -> None:
+    run_dir = paths.RunDir(tmp_path / "o-r-pr5-aaaaaaaa").create()
+    meta = {"number": 5, "url": "https://github.com/o/r/pull/5", "headRefOid": "a" * 40}
+    run_dir.meta.write_text(json.dumps(meta), encoding="utf-8")
+    served: list = []
+    monkeypatch.setattr(pr_flow.stack_server, "serve_stack", lambda **kw: served.append(kw) or 0)
+    assert pr_flow.serve_pr_run(run_dir, lambda _rd: ReviewConfig(augment=False), argv=()) == 0
+    assert (served[0]["stack_number"], served[0]["repo"], served[0]["layer"]) == (None, "o/r", run_dir)
+    assert pr_flow.serve_pr_run(paths.RunDir(tmp_path / "nope"), lambda _rd: ReviewConfig(), argv=()) == 2

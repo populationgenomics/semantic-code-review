@@ -81,18 +81,6 @@ class _Host:
     def __init__(self) -> None:
         self.mounts: set[int] = set()
         self.augmenting: set[int] = set()
-        self.opened: list[paths.RunDir] = []
-        self.replaced: list[paths.RunDir] = []
-
-    def open_run(self, run_dir: paths.RunDir) -> str:
-        self.opened.append(run_dir)
-        number = int(json.loads(run_dir.meta.read_text())["number"])
-        self.mounts.add(number)
-        return stack_routes.mount_prefix(number)
-
-    def replace_run(self, run_dir: paths.RunDir) -> str:
-        self.replaced.append(run_dir)
-        return stack_routes.mount_prefix(int(json.loads(run_dir.meta.read_text())["number"]))
 
     def mounted(self, pr_number: int) -> str | None:
         return stack_routes.mount_prefix(pr_number) if pr_number in self.mounts else None
@@ -204,20 +192,6 @@ def test_refresh_without_a_backend_reports_the_change_and_writes_nothing(tmp_pat
     assert (payload["changed"], payload["can_generate"], payload["generating"]) == (True, False, False)
 
 
-def test_reopen_layer_replaces_a_mounted_layers_run(tmp_path, monkeypatch, stack) -> None:
-    _GitHub(monkeypatch, stack)
-    host = _Host()
-    new = _run_dir(tmp_path, 2, {"headRefOid": "b" * 40}, slug="o-r-pr2-bbbbbbbb")
-    monkeypatch.setattr(stack_routes, "materialize_github_pr_run", lambda _url, _root: new)
-    service = _service(tmp_path, host=host)
-    with pytest.raises(stack_routes.StackError) as e:
-        service.reopen_layer(2)
-    assert e.value.status == 409
-    host.mounts.add(2)
-    assert service.reopen_layer(2) == "o-r-pr2-bbbbbbbb"
-    assert host.replaced == [new]
-
-
 def test_a_vanished_stack_is_a_404(tmp_path, monkeypatch) -> None:
     _GitHub(monkeypatch, None)
     with pytest.raises(stack_routes.StackError) as e:
@@ -239,27 +213,12 @@ def test_a_layers_status_reads_the_server_then_the_runs_on_disk(tmp_path, monkey
     assert statuses == ["processing", "reviewed", "open", "reviewed-earlier", "not-opened"]
 
 
-def test_open_layer_materialises_and_mounts_a_layer_once(tmp_path, monkeypatch, stack) -> None:
+def test_require_layer_refuses_a_pr_outside_the_stack(tmp_path, monkeypatch, stack) -> None:
     _GitHub(monkeypatch, stack)
-    host = _Host()
-    fetched: list[str] = []
-
-    def materialize(url, _root):
-        fetched.append(url)
-        return _run_dir(tmp_path, 2)
-
-    monkeypatch.setattr(stack_routes, "materialize_github_pr_run", materialize)
-    service = _service(tmp_path, host=host)
-    assert service.open_layer(2) == {"pr": 2, "path": "/pr/2"}
-    assert service.open_layer(2) == {"pr": 2, "path": "/pr/2"}
-    assert fetched == ["https://github.com/o/r/pull/2"]
-    assert len(host.opened) == 1
-
-
-def test_open_layer_refuses_a_pr_outside_the_stack(tmp_path, monkeypatch, stack) -> None:
-    _GitHub(monkeypatch, stack)
+    service = _service(tmp_path)
+    service.require_layer(2)
     with pytest.raises(stack_routes.StackError) as e:
-        _service(tmp_path).open_layer(42)
+        service.require_layer(42)
     assert e.value.status == 404
 
 
@@ -270,6 +229,7 @@ def test_a_runs_repo_and_stack_come_from_its_meta(tmp_path) -> None:
     stacked = _run_dir(tmp_path, 2, {"stack": {"number": 9, "position": 2, "layers": []}})
     assert stack_routes.stack_number_of_run(stacked) == 9
     assert stack_routes.server_record_path(tmp_path, "o/r", 9) == tmp_path / "stacks" / "o-r-stack9.server.json"
+    assert stack_routes.pr_server_record_path(tmp_path, "o/r", 5) == tmp_path / "stacks" / "o-r-pr5.server.json"
 
 
 def test_argv_serving_retargets_the_last_serve_run() -> None:
@@ -307,6 +267,7 @@ def stack_srv(tmp_path, monkeypatch, stack):
         counterpart="claude",
         argv=(),
         stack=_service(tmp_path, _Generator(), host),
+        opener=lambda n: {"pr": n, "path": f"/pr/{n}", "run_id": "x"},
         prefs_path=tmp_path / "prefs.json",
     )
     for n in (1, 2):
@@ -433,9 +394,10 @@ def test_the_refresh_route_tells_every_layer_when_the_document_is_written(stack_
 
 
 def test_the_open_route_refuses_a_non_numeric_layer(stack_srv) -> None:
-    code, body = _post(f"{stack_srv.url()}/stack/open/abc")
+    code, body = _post(f"{stack_srv.url()}/open/abc")
     assert code == 400
     assert "not a PR number" in body["error"]
+    assert _post(f"{stack_srv.url()}/open/7") == (200, {"pr": 7, "path": "/pr/7", "run_id": "x"})
 
 
 def test_a_single_run_server_has_no_stack_routes(tmp_path) -> None:
@@ -450,6 +412,7 @@ def test_a_single_run_server_has_no_stack_routes(tmp_path) -> None:
     srv.start()
     try:
         assert _get(f"{srv.url()}/stack")[0] == 404
+        assert _post(f"{srv.url()}/open/1")[0] == 404
         assert _get(f"{srv.url()}/data.json")[1]["stack"] is False
     finally:
         srv.stop()
@@ -520,7 +483,105 @@ def test_replace_run_swaps_the_mount_and_sends_the_old_tabs_on(tmp_path, monkeyp
     assert not new.server_json.exists()
 
 
-# --- servers.ensure_stack_layer: reaching the stack's server ---------------------
+# --- StackServer: opening a PR, and a PR outside any stack -----------------------
+
+
+def _pr_server(runs: pathlib.Path, **subject) -> stack_server.StackServer:
+    cfg = ReviewConfig(runs_root=runs, augment=False, open_browser=False)
+    return stack_server.StackServer(
+        repo="o/r",
+        runs_root=runs,
+        cfg=cfg,
+        config_for=lambda _rd: cfg,
+        argv=["pr", "o/r", "5", servers.SERVE_RUN_FLAG, "x"],
+        **subject,
+    )
+
+
+def test_a_server_is_a_stacks_or_one_prs(tmp_path) -> None:
+    for subject in ({"stack_number": None}, {"stack_number": 9, "pr_number": 5}):
+        with pytest.raises(ValueError, match="a stack's or one PR's"):
+            _pr_server(tmp_path, **subject)
+
+
+def test_a_pr_outside_any_stack_has_a_server_of_its_own(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(ReviewSession, "resume_pending_review", lambda _self: None)
+    runs = tmp_path / "runs"
+    run_dir = _run_dir(runs, 5)
+    run_dir.raw_diff.write_text("", encoding="utf-8")
+    fetched: list[str] = []
+
+    def materialize(url, _root):
+        fetched.append(url)
+        return run_dir
+
+    monkeypatch.setattr(stack_server, "materialize_github_pr_run", materialize)
+    server = _pr_server(runs, stack_number=None, pr_number=5)
+    assert server.record == runs / "stacks" / "o-r-pr5.server.json"
+    assert (server.service, server.describe()) == (None, "#5")
+    server.srv.start()
+    url = server.srv.url()
+    try:
+        # Opened once; a second ask answers with what is mounted.
+        opened = {"pr": 5, "path": "/pr/5", "run_id": run_dir.slug}
+        assert _post(f"{url}/open/5") == (200, opened)
+        assert _post(f"{url}/open/5") == (200, opened)
+        assert fetched == ["https://github.com/o/r/pull/5"]
+        code, body = _post(f"{url}/open/6")
+        assert (code, body["error"]) == (404, "this server reviews #5, not #6")
+        # No stack: no rail, no stack routes, and the root is the PR's page.
+        assert _get(f"{url}/pr/5/data.json")[1]["stack"] is False
+        assert _get(f"{url}/stack")[0] == 404
+        with urllib.request.urlopen(f"{url}/", timeout=5) as r:
+            assert r.url == f"{url}/pr/5/"
+            assert '<meta name="scr-session-endpoint" content="/pr/5">' in r.read().decode()
+        assert stream.read_server_info(run_dir).url == f"{url}/pr/5"
+    finally:
+        server.srv.stop()
+        server.remove_records()
+
+
+def test_opening_a_stacks_layer_checks_it_is_one(tmp_path, monkeypatch, stack) -> None:
+    _GitHub(monkeypatch, stack)
+    monkeypatch.setattr(ReviewSession, "resume_pending_review", lambda _self: None)
+    runs = tmp_path / "runs"
+    run_dir = _run_dir(runs, 2)
+    run_dir.raw_diff.write_text("", encoding="utf-8")
+    monkeypatch.setattr(stack_server, "materialize_github_pr_run", lambda _url, _root: run_dir)
+    server = _pr_server(runs, stack_number=9)
+    assert server.describe() == "stack #9"
+    server.srv.start()
+    try:
+        with pytest.raises(stack_routes.StackError) as e:
+            server.open_pr(42)
+        assert e.value.status == 404
+        assert server.open_pr(2) == {"pr": 2, "path": "/pr/2", "run_id": run_dir.slug}
+    finally:
+        server.srv.stop()
+        server.remove_records()
+
+
+def test_a_moved_head_is_followed_onto_the_same_mount(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(ReviewSession, "resume_pending_review", lambda _self: None)
+    runs = tmp_path / "runs"
+    old = _run_dir(runs, 5)
+    new = _run_dir(runs, 5, {"headRefOid": "b" * 40}, slug="o-r-pr5-bbbbbbbb")
+    for run_dir in (old, new):
+        run_dir.raw_diff.write_text("", encoding="utf-8")
+    monkeypatch.setattr(stack_server, "materialize_github_pr_run", lambda _url, _root: new)
+    server = _pr_server(runs, stack_number=None, pr_number=5)
+    server.srv.start()
+    try:
+        server.open_run(old)
+        session = server.srv.mounted("/pr/5")
+        assert server._follow("/pr/5", session) == new.slug
+        assert server.srv.mounted("/pr/5").run_dir.slug == new.slug
+    finally:
+        server.srv.stop()
+        server.remove_records()
+
+
+# --- servers.ensure_pr: reaching the PR's server ---------------------------------
 
 
 def _info(url: str) -> stream.ServerInfo:
@@ -529,15 +590,21 @@ def _info(url: str) -> stream.ServerInfo:
 
 @pytest.fixture
 def reach(tmp_path, monkeypatch):
-    """`ensure_stack_layer` with the records and processes stubbed: set
-    `held` (the layer's record) and `running` (the stack's), read
-    `spawned` and `asked`.
+    """`ensure_pr` with the records and processes stubbed: set `held`
+    (the run's record), `running` (the server's) and `answers` (what the
+    running server says to each POST, by URL suffix); read `spawned`
+    and `asked`.
     """
 
-    r = types.SimpleNamespace(held=None, running=None, spawned=[], asked=[])
+    r = types.SimpleNamespace(held=None, running=None, spawned=[], asked=[], answers={})
+
+    def post(url: str):
+        r.asked.append(url)
+        return next(answer for suffix, answer in r.answers.items() if url.endswith(suffix))
+
     monkeypatch.setattr(servers, "clear_for", lambda _rd, **_kw: r.held)
     monkeypatch.setattr(servers, "clear_record", lambda _rec, **_kw: r.running)
-    monkeypatch.setattr(servers, "_open_layer", lambda info, n, **_kw: r.asked.append((info.url, n)) or f"/pr/{n}")
+    monkeypatch.setattr(servers, "_post", post)
     monkeypatch.setattr(servers, "spawn", lambda _rd, argv, **_kw: r.spawned.append(argv))
     monkeypatch.setattr(servers, "await_server_info", lambda _rd, _child: _info("http://new/pr/5"))
     r.run_dir = _run_dir(tmp_path, 5)
@@ -545,24 +612,50 @@ def reach(tmp_path, monkeypatch):
     return r
 
 
-def _ensure(r) -> servers.LayerServed | None:
-    return servers.ensure_stack_layer(r.run_dir, 5, r.record, ["pr", "argv"], program="scr pr")
+def _ensure(r) -> servers.PrServed | None:
+    return servers.ensure_pr(r.run_dir, 5, r.record, ["pr", "argv"], program="scr pr")
 
 
-def test_a_layer_the_stack_server_holds_is_reused(reach) -> None:
+def _served(url: str, r, *, run_id: str | None = None, opened: bool = False) -> servers.PrServed:
+    return servers.PrServed(url=url, run_id=run_id or r.run_dir.slug, opened_on_running=opened)
+
+
+def test_a_run_the_server_holds_is_reused(reach) -> None:
     reach.held = _info("http://old/pr/5")
-    assert _ensure(reach) == servers.LayerServed(url="http://old/pr/5", opened_on_running=False)
+    assert _ensure(reach) == _served("http://old/pr/5", reach)
     assert (reach.asked, reach.spawned) == ([], [])
 
 
-def test_a_running_stack_server_is_asked_to_open_the_layer(reach) -> None:
+def test_a_running_server_is_asked_to_open_the_pr(reach) -> None:
     reach.running = _info("http://stack")
-    assert _ensure(reach) == servers.LayerServed(url="http://stack/pr/5", opened_on_running=True)
-    assert (reach.asked, reach.spawned) == ([("http://stack", 5)], [])
+    reach.answers = {"/open/5": {"pr": 5, "path": "/pr/5", "run_id": reach.run_dir.slug}}
+    assert _ensure(reach) == _served("http://stack/pr/5", reach, opened=True)
+    assert (reach.asked, reach.spawned) == (["http://stack/open/5"], [])
 
 
-def test_with_no_stack_server_one_is_started_with_the_layer(reach) -> None:
-    assert _ensure(reach) == servers.LayerServed(url="http://new/pr/5", opened_on_running=False)
+def test_a_running_server_holding_an_earlier_head_is_asked_to_follow(reach, capsys) -> None:
+    reach.running = _info("http://stack")
+    reach.answers = {
+        "/open/5": {"pr": 5, "path": "/pr/5", "run_id": "o-r-pr5-00000000"},
+        "/refresh": {"moved": True, "head_sha": "a" * 40, "run_id": reach.run_dir.slug},
+    }
+    assert _ensure(reach) == _served("http://stack/pr/5", reach, opened=True)
+    assert reach.asked == ["http://stack/open/5", "http://stack/pr/5/refresh"]
+    # Refused (the reviewer's comments are on the earlier head): that head stays, and the command says so.
+    reach.answers["/refresh"] = "#5 has moved to aaaaaaaa; send and submit, or discard, your 1 comment(s) first"
+    assert _ensure(reach) == _served("http://stack/pr/5", reach, run_id="o-r-pr5-00000000", opened=True)
+    assert "the viewer still shows o-r-pr5-00000000: #5 has moved" in capsys.readouterr().err
+
+
+def test_a_server_that_will_not_open_the_pr_is_an_error(reach, capsys) -> None:
+    reach.running = _info("http://stack")
+    reach.answers = {"/open/5": "#5 is not in stack #9"}
+    assert _ensure(reach) is None
+    assert "would not open #5: #5 is not in stack #9" in capsys.readouterr().err
+
+
+def test_with_no_server_one_is_started_with_the_run(reach) -> None:
+    assert _ensure(reach) == _served("http://new/pr/5", reach)
     assert reach.spawned == [["pr", "argv"]]
 
 

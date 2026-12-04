@@ -37,11 +37,9 @@ from ..viewer.build_json import build_pending_viewer_json, build_viewer_json
 from . import identity, servers, stream
 from .comments import Comment, CommentStore
 from .config import ReviewConfig
-from .pending_review import ReviewSink
 from .server import ReviewServer
 from .session import (
     ConsoleCallable,
-    Counterpart,
     ExplainerCallable,
     ExplainerSectionCallable,
     FoldSummaryCallable,
@@ -213,7 +211,6 @@ def serve_foreground(
     *,
     argv: Sequence[str],
     program: str,
-    github: ReviewSink | None = None,
 ) -> int:
     """`--foreground`: serve a materialised run in this process until the
     session ends — the idle clock, `POST /exit`, SIGTERM or Ctrl-C — and
@@ -233,7 +230,6 @@ def serve_foreground(
             run_dir,
             cfg,
             argv=record_argv,
-            github=github,
             on_ready=lambda url: print_run_id(run_dir, url),
         )
     except KeyboardInterrupt:
@@ -247,16 +243,14 @@ def serve_run(
     cfg: ReviewConfig,
     *,
     argv: Sequence[str],
-    github: ReviewSink | None = None,
     on_ready: Callable[[str], None] | None = None,
 ) -> int:
     """Serve an already-materialised run until the tab has been gone for
     the idle period. What `--serve-run` runs as the detached server, and
     what `serve_foreground` runs in the invoking process.
 
-    With `github` the counterpart is GitHub (`scr pr`): the run's pending
-    review is resumed before serving and Sends deliver into it. Without,
-    Claude is: the comments reach it through `scr review --wait`.
+    Claude is the counterpart: the comments reach it through `scr review
+    --wait`. A PR's run is served by `stack_server` instead.
 
     `argv` is what `server.json` records for `scr runs restart`: the
     detached server's own arguments (`sys.argv[1:]`). `on_ready` runs
@@ -278,9 +272,7 @@ def serve_run(
         run_dir,
         cfg,
         tasks,
-        counterpart="github" if github is not None else "claude",
         argv=argv,
-        github=github,
         on_ready=on_ready,
     )
     return 0
@@ -330,9 +322,7 @@ def serve_review(
     cfg: ReviewConfig,
     tasks: ServerTasks,
     *,
-    counterpart: Counterpart,
     argv: Sequence[str],
-    github: ReviewSink | None = None,
     on_ready: Callable[[str], None] | None = None,
 ) -> ServeResult:
     """Render the viewer for a populated run dir, host the back-channel
@@ -344,10 +334,6 @@ def serve_review(
     to reach it, which build it is and how to start it again (`argv`
     is what `scr runs restart` re-executes; see `ReviewServer`); it is
     removed on the way out.
-
-    `github` is the [[pending-review]] when the counterpart is GitHub; an
-    existing one is resumed before the server binds, so the first
-    `/comments` a tab fetches already holds what it carried.
 
     `serve_run` calls this with a run dir whose `meta.json`, `raw.diff`,
     and worktrees are already in place. If ``tasks.augment`` is supplied, the server starts
@@ -372,9 +358,8 @@ def serve_review(
     srv = ReviewServer(
         run_dir=run_dir,
         viewer_json=viewer_json,
-        counterpart=counterpart,
+        counterpart="claude",
         argv=argv,
-        github=github,
         port=cfg.port,
         debug=cfg.debug,
         # Known at construction, not at wire-up: the viewer needs to
@@ -382,8 +367,6 @@ def serve_review(
         # /data.json, well before augmentation has finished.
         explainer=tasks.explainer is not None,
     )
-    if github is not None:
-        srv.session.resume_pending_review()
     srv.start()
     try:
         log.info("review server at %s", srv.url())

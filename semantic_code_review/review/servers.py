@@ -347,47 +347,61 @@ def ensure_server(run_dir: paths.RunDir, child_argv: Sequence[str], *, program: 
     return info.url
 
 
-#: How long the invoking process waits for a running stack server to
-#: open a layer: it materialises the run (a git fetch) before answering.
-_OPEN_LAYER_TIMEOUT = 300.0
+#: How long the invoking process waits for a running server to open a
+#: PR or follow its head: it materialises the run (a git fetch) before
+#: answering.
+_OPEN_PR_TIMEOUT = 300.0
 
 
 @dataclasses.dataclass(frozen=True)
-class LayerServed:
-    """Where a stacked PR's layer is served, and whether a running stack
-    server was asked to open it (rather than already holding it, or a
-    new server starting with it open).
+class PrServed:
+    """Where a PR is served, the run its mount holds — an earlier head's
+    when the server could not follow the PR to its current one — and
+    whether a running server was asked to open it (rather than already
+    holding it, or a new server starting with it open).
     """
 
     url: str
+    run_id: str
     opened_on_running: bool
 
 
-def ensure_stack_layer(
+def ensure_pr(
     run_dir: paths.RunDir, pr_number: int, record: pathlib.Path, child_argv: Sequence[str], *, program: str
-) -> LayerServed | None:
-    """Serve layer `pr_number` (`run_dir`) on its stack's server of this
-    build (ADR 0010): the layer's own record reused when that server
-    already has it open; else a running stack server, found by `record`,
-    asked to open it; else a stack server spawned from `child_argv`
-    (`--serve-run` form) with it open, and awaited. A stack server of
-    another build is stopped first. None when the layer could not be
-    served; why is on stderr.
+) -> PrServed | None:
+    """Serve PR `pr_number` at `run_dir`'s head on its server of this
+    build (ADR 0010) — its stack's, or its own, found by `record`: the
+    run's own record reused when that server already has it open; else
+    the running server asked to open the PR, and to follow its head
+    (ADR 0011) when it holds the PR at another; else a server spawned
+    from `child_argv` (`--serve-run` form) with the run open, and
+    awaited. A server of another build is stopped first. None when the
+    PR could not be served; why is on stderr.
     """
     this = identity.this_build()
     existing = clear_for(run_dir, this=this, program=program, err=sys.stderr)
     if existing is not None:
-        sys.stderr.write(f"{program}: the stack's server already has #{pr_number} open at {existing.url}\n")
+        sys.stderr.write(f"{program}: a server already has #{pr_number} open at {existing.url}\n")
         sys.stderr.flush()
-        return LayerServed(url=existing.url, opened_on_running=False)
-    stack_server = clear_record(record, this=this, program=program, err=sys.stderr, holds="this stack")
-    if stack_server is not None:
-        path = _open_layer(stack_server, pr_number, program=program)
-        if path is None:
+        return PrServed(url=existing.url, run_id=run_dir.slug, opened_on_running=False)
+    running = clear_record(record, this=this, program=program, err=sys.stderr, holds=f"#{pr_number}")
+    if running is not None:
+        opened = _post(running.url + f"/open/{pr_number}")
+        if isinstance(opened, str):
+            sys.stderr.write(f"{program}: the server at {running.url} would not open #{pr_number}: {opened}\n")
+            sys.stderr.flush()
             return None
-        sys.stderr.write(f"{program}: opened #{pr_number} on the stack's server at {stack_server.url}\n")
+        url, run_id = running.url + str(opened["path"]), str(opened["run_id"])
+        sys.stderr.write(f"{program}: opened #{pr_number} on the server at {running.url}\n")
+        if run_id != run_dir.slug:
+            followed = _post(url + "/refresh")
+            if isinstance(followed, str) or not followed.get("moved"):
+                why = followed if isinstance(followed, str) else "its refresh found the head unmoved"
+                sys.stderr.write(f"{program}: the viewer still shows {run_id}: {why}\n")
+            else:
+                run_id = str(followed["run_id"])
         sys.stderr.flush()
-        return LayerServed(url=stack_server.url + path, opened_on_running=True)
+        return PrServed(url=url, run_id=run_id, opened_on_running=True)
     child = spawn(run_dir, child_argv, cwd=os.getcwd())
     info = await_server_info(run_dir, child)
     if info is None:
@@ -395,7 +409,7 @@ def ensure_stack_layer(
         sys.stderr.write(_tail(run_dir.server_log))
         sys.stderr.flush()
         return None
-    return LayerServed(url=info.url, opened_on_running=False)
+    return PrServed(url=info.url, run_id=run_dir.slug, opened_on_running=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -432,24 +446,23 @@ def ensure_stack(record: pathlib.Path, child_argv: Sequence[str], *, program: st
     return StackServed(url=info.url, reused=False)
 
 
-def _open_layer(info: stream.ServerInfo, pr_number: int, *, program: str) -> str | None:
-    """`POST /stack/open/<n>` to a running stack server: the layer's mount
-    path, or None with the server's refusal on stderr.
+def _post(url: str) -> dict[str, Any] | str:
+    """`POST url` to a running server: its JSON answer, or — as a string
+    — why there is none: the server's own refusal, or that it could not
+    be reached.
     """
-    req = urllib.request.Request(info.url + f"/stack/open/{pr_number}", data=b"", method="POST")
+    req = urllib.request.Request(url, data=b"", method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=_OPEN_LAYER_TIMEOUT) as r:
-            payload = json.loads(r.read().decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=_OPEN_PR_TIMEOUT) as r:
+            return dict(json.loads(r.read().decode("utf-8")))
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
-        sys.stderr.write(f"{program}: the stack's server would not open #{pr_number}: HTTP {e.code} {body}\n")
-        sys.stderr.flush()
-        return None
+        try:
+            return str(json.loads(body)["error"])
+        except (ValueError, KeyError, TypeError):
+            return f"HTTP {e.code} {body}"
     except (urllib.error.URLError, OSError, ValueError) as e:
-        sys.stderr.write(f"{program}: could not reach the stack's server at {info.url}: {e}\n")
-        sys.stderr.flush()
-        return None
-    return str(payload["path"])
+        return f"could not reach it: {e}"
 
 
 def _tail(path: pathlib.Path, lines: int = 20) -> str:
@@ -503,7 +516,7 @@ __all__ = [
     "SERVE_STACK_FLAG",
     "STOP_GRACE",
     "CannotRestart",
-    "LayerServed",
+    "PrServed",
     "Probe",
     "Recorded",
     "StackServed",
@@ -513,9 +526,9 @@ __all__ = [
     "clear_for",
     "clear_record",
     "describe_build",
+    "ensure_pr",
     "ensure_server",
     "ensure_stack",
-    "ensure_stack_layer",
     "pid_alive",
     "probe",
     "probe_health",

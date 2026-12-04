@@ -1041,7 +1041,6 @@ def test_serve_review_serves_pending_then_streams_and_finalises(run_dir: paths.R
             run_dir,
             ReviewConfig(port=0, timeout=10, open_browser=False),
             ServerTasks(augment=fake_augment),
-            counterpart="claude",
             argv=(),
             on_ready=_on_ready,
         )
@@ -1095,7 +1094,6 @@ def test_serve_review_reports_the_idle_shutdown(run_dir: paths.RunDir, capsys) -
         run_dir,
         ReviewConfig(port=0, timeout=1, open_browser=False),
         ServerTasks(),
-        counterpart="claude",
         argv=(),
     )
     assert result.clean is False

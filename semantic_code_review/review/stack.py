@@ -3,11 +3,10 @@
 A stack's server serves every layer the reviewer opens, each a session
 mounted at `/pr/<n>`. `StackService` is what its root routes call: read
 the stack document beside the stack as it stands now, generate it, list
-the layers with how far each has been reviewed, and open a layer — which
-materialises its run and hands it to the server to mount
-(`LayerHost.open_run`). The server starts a generation when it starts
-(`start_generation`), so the document is there, or on its way, for the
-first page.
+the layers with how far each has been reviewed, and say whether a PR is
+one of them. Opening a layer is the server's (`stack_server`). The
+server starts a generation when it starts (`start_generation`), so the
+document is there, or on its way, for the first page.
 
 The document is `stack_doc_schema.document_path`, outside any run
 directory, so every layer reads the same one.
@@ -25,7 +24,7 @@ from typing import Any, Literal, Protocol
 
 from .. import errors, git_ops, paths
 from ..augment import stack_doc_schema
-from ..fetch import github_stack, materialize_github_pr_run
+from ..fetch import github_stack
 
 log = logging.getLogger(__name__)
 
@@ -42,22 +41,9 @@ LayerStatus = Literal["reviewed", "processing", "open", "reviewed-earlier", "not
 
 
 class LayerHost(Protocol):
-    """What the server process provides the stack routes: mounting a
-    layer's run and saying what it holds.
+    """What the server process tells the stack routes about the layers
+    it holds.
     """
-
-    def open_run(self, run_dir: paths.RunDir) -> str:
-        """Mount `run_dir`'s session (if not mounted) and start its
-        augmentation; return its mount prefix.
-        """
-        ...
-
-    def replace_run(self, run_dir: paths.RunDir) -> str:
-        """Mount `run_dir`'s session in place of the one its layer is
-        mounted as, start its augmentation, and send the old session's
-        tabs to it; return the mount prefix.
-        """
-        ...
 
     def mounted(self, pr_number: int) -> str | None:
         """The mount prefix of layer `pr_number`, if it is mounted."""
@@ -89,6 +75,15 @@ def server_record_path(runs_root: pathlib.Path, repo: str, stack_number: int) ->
     """The stack server's record, beside the stack document."""
     doc = stack_doc_schema.document_path(runs_root, repo, stack_number)
     return doc.with_name(doc.stem + ".server.json")
+
+
+def pr_server_record_path(runs_root: pathlib.Path, repo: str, pr_number: int) -> pathlib.Path:
+    """The record of the server of a PR outside any stack, where a
+    stack's server keeps its own. Not in a run directory: the server
+    outlives the run of one head.
+    """
+    owner, name = repo.split("/", 1)
+    return server_record_path(runs_root, repo, 0).with_name(f"{owner}-{name}-pr{pr_number}.server.json")
 
 
 def repo_of_run(run_dir: paths.RunDir) -> str:
@@ -136,9 +131,6 @@ class StackService:
         # Whether a generation holds `_slot`, and why the last one failed.
         self._generating = False
         self._error: str | None = None
-        # Opening materialises a run; one at a time, so two presses on the
-        # same layer mount it once.
-        self._opening = threading.Lock()
 
     def read(self) -> dict[str, Any]:
         """The stack as it stands on GitHub, each layer's review status,
@@ -236,48 +228,15 @@ class StackService:
             self._generating = False
             self._slot.release()
 
-    def open_layer(self, pr_number: int) -> dict[str, Any]:
-        """Mount layer `pr_number` on this server — materialising its run
-        and starting its augmentation if it is not mounted — and answer
-        with its mount path.
+    def require_layer(self, pr_number: int) -> None:
+        """Refuse a PR that is not a layer of this stack.
 
         Raises:
             StackError: 404 when the PR is not in this stack; 502 when
                 GitHub cannot be asked.
         """
-        with self._opening:
-            prefix = self._host.mounted(pr_number)
-            if prefix is None:
-                stack = self._current()
-                if pr_number not in [layer.number for layer in stack.layers]:
-                    raise StackError(404, f"#{pr_number} is not in stack #{self.stack_number}")
-                try:
-                    run_dir = materialize_github_pr_run(
-                        f"https://github.com/{self.repo}/pull/{pr_number}", self._runs_root
-                    )
-                except git_ops.GhError as e:
-                    raise StackError(502, f"could not fetch #{pr_number}: {e}") from e
-                prefix = self._host.open_run(run_dir)
-        return {"pr": pr_number, "path": prefix}
-
-    def reopen_layer(self, pr_number: int) -> str:
-        """Mount layer `pr_number`'s run at its current head in place of
-        the session it is mounted as (a refresh that found the head
-        moved, ADR 0011); return the new run's id.
-
-        Raises:
-            StackError: 409 when the layer is not mounted; 502 when
-                GitHub cannot be asked.
-        """
-        with self._opening:
-            if self._host.mounted(pr_number) is None:
-                raise StackError(409, f"#{pr_number} is not open on this server")
-            try:
-                run_dir = materialize_github_pr_run(f"https://github.com/{self.repo}/pull/{pr_number}", self._runs_root)
-            except git_ops.GhError as e:
-                raise StackError(502, f"could not fetch #{pr_number}: {e}") from e
-            self._host.replace_run(run_dir)
-        return run_dir.slug
+        if pr_number not in [layer.number for layer in self._current().layers]:
+            raise StackError(404, f"#{pr_number} is not in stack #{self.stack_number}")
 
     def _current(self) -> github_stack.PrStack:
         try:
@@ -354,6 +313,7 @@ __all__ = [
     "StackGenerator",
     "StackService",
     "mount_prefix",
+    "pr_server_record_path",
     "repo_of_run",
     "server_record_path",
     "stack_number_of_run",

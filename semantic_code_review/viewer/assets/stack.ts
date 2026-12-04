@@ -7,7 +7,7 @@
 // any mount: `GET /stack` (the layers as GitHub reports them now, each
 // one's review status, the shared document, whether it is stale or being
 // written), `POST /stack/refresh` (re-read it, rewriting a stale document) and
-// `POST /stack/open/<n>` (mount a layer, starting its augmentation).
+// `POST /open/<n>` (mount a layer, starting its augmentation).
 // Every page shows one subject, the stack or one layer; the rail says
 // which and is the way between them. Moving is a navigation: the server
 // is the same, so nothing is spawned.
@@ -127,7 +127,7 @@ async function openLayer(pr: number): Promise<void> {
   delete _openErrors[pr];
   _changed();
   try {
-    const payload = await _request<{ pr: number; path: string }>("POST", `/stack/open/${pr}`);
+    const payload = await _request<{ pr: number; path: string }>("POST", `/open/${pr}`);
     _go(`${payload.path}/`);
   } catch (e) {
     _openErrors[pr] = _message(e);

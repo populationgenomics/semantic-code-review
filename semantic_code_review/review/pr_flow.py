@@ -2,17 +2,19 @@
 review server.
 
 Preflights ``gh``, resolves the PR number (picker or explicit),
-materialises the [[run-directory]] and hands it to `runner.detach_server`, which spawns the server as a
-detached child and prints the viewer's URL and the run id (ADR 0009).
-The child — `scr pr … --serve-run <slug>` — serves with GitHub as the
+materialises the [[run-directory]] and serves it on the PR's server
+(`stack_server`, ADR 0010), reached through `servers.ensure_pr`: a
+running one is asked to open the PR, else one is spawned as a detached
+child — `scr pr … --serve-run <slug>` — and the viewer's URL and the run
+id are printed (ADR 0009). The server has GitHub as the
 [[counterpart]]: Sends go into the reviewer's [[pending-review]] and
 Submit publishes it, all from the browser. Nothing comes back to this
 process: it has returned by then.
 
-A PR in a GitHub stack is served by its stack's server instead
-(`stack_server`, ADR 0010): one process for every layer opened, reached
-through `servers.ensure_stack_layer`. A stack's own number opens that
-server at the stack page with no layer open (`servers.ensure_stack`).
+A PR in a GitHub stack is served by its stack's server, one process for
+every layer opened; a PR outside any stack by a server of its own, the
+same server with one mount. A stack's own number opens its server at
+the stack page with no layer open (`servers.ensure_stack`).
 
 The flow uses plain ``sys.stderr`` / ``sys.stdout`` for I/O so it's
 testable without a Typer dependency. ``cli/pr.py`` is the CLI wrapper
@@ -113,20 +115,10 @@ def run_pr_flow(opts: PrFlowOptions, *, argv: Sequence[str], foreground: bool = 
     # settles its own: a bad committed config then fails this command
     # rather than a child whose log the user has to read.
     cfg = opts.config_for(run_dir)
-    if meta.get("stack") is not None:
-        return _serve_layer(run_dir, int(meta["number"]), opts, cfg, argv=argv, foreground=foreground)
-    if foreground:
-        return runner.serve_foreground(
-            run_dir,
-            cfg,
-            argv=argv,
-            program="scr pr",
-            github=pending_review.for_run(run_dir),
-        )
-    return runner.detach_server(run_dir, cfg, argv=argv, program="scr pr")
+    return _serve_pr(run_dir, int(meta["number"]), opts, cfg, argv=argv, foreground=foreground)
 
 
-def _serve_layer(
+def _serve_pr(
     run_dir: paths.RunDir,
     number: int,
     opts: PrFlowOptions,
@@ -135,17 +127,16 @@ def _serve_layer(
     argv: Sequence[str],
     foreground: bool,
 ) -> int:
-    """Serve a stacked PR on its stack's server (ADR 0010)."""
+    """Serve a PR's run on its server: its stack's when it is a layer of
+    one, else a server of that PR alone (ADR 0010).
+    """
     stack_number = stack_routes.stack_number_of_run(run_dir)
-    assert stack_number is not None  # the caller checked meta.json's stack
     if foreground:
         return stack_server.serve_stack_foreground(
             repo=opts.repo, stack_number=stack_number, cfg=cfg, config_for=opts.config_for, argv=argv, layer=run_dir
         )
-    record = stack_routes.server_record_path(opts.runs_root, opts.repo, stack_number)
-    served = servers.ensure_stack_layer(
-        run_dir, number, record, runner.serve_argv(argv, cfg, run_dir), program="scr pr"
-    )
+    record = stack_server.record_for(opts.runs_root, opts.repo, stack_number, run_dir)
+    served = servers.ensure_pr(run_dir, number, record, runner.serve_argv(argv, cfg, run_dir), program="scr pr")
     if served is None:
         return 2
     if served.opened_on_running and cfg.open_browser:
@@ -153,7 +144,8 @@ def _serve_layer(
             webbrowser.open(served.url)
         except Exception as e:  # noqa: BLE001
             log.warning("could not open browser: %s", e)
-    runner.print_run_id(run_dir, served.url)
+    sys.stdout.write(f"viewer: {served.url}\nrun_id: {served.run_id}\n")
+    sys.stdout.flush()
     return 0
 
 
@@ -196,24 +188,22 @@ def serve_pr_stack(stack_number: int, opts: PrFlowOptions, *, argv: Sequence[str
 def serve_pr_run(
     run_dir: paths.RunDir, config_for: Callable[[paths.RunDir], ReviewConfig], *, argv: Sequence[str]
 ) -> int:
-    """The detached server for a PR run: what `scr pr --serve-run` runs.
-    GitHub is the counterpart; the pending review is read off the run's
-    `meta.json`. `argv` is this process's own arguments, recorded for
-    `scr runs restart`. A stacked PR's run starts its stack's server
-    (`stack_server.serve_stack`), which reads each layer's settings with
-    `config_for`.
+    """The detached server for a PR run: what `scr pr --serve-run` runs
+    (`stack_server.serve_layer`): the PR's stack's server, or a server
+    of the PR alone, with the run open. GitHub is the counterpart; the
+    pending review is read off the run's `meta.json`. `argv` is this
+    process's own arguments, recorded for `scr runs restart`.
     """
     if not run_dir.meta.exists():
         _err(f"scr pr: {run_dir.path} is not a run directory")
         return 2
-    if stack_routes.stack_number_of_run(run_dir) is not None:
-        return stack_server.serve_layer(run_dir, config_for, argv=argv)
     try:
-        sink = pending_review.for_run(run_dir)
+        # What the server will mount the run with; refused here, before a port is bound.
+        pending_review.for_run(run_dir)
     except ValueError as e:
         _err(f"scr pr: {e}")
         return 2
-    return runner.serve_run(run_dir, config_for(run_dir), argv=argv, github=sink)
+    return stack_server.serve_layer(run_dir, config_for, argv=argv)
 
 
 def _resolve_pr_number(repo: str) -> tuple[int | None, int | None]:

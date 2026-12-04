@@ -245,20 +245,34 @@ def test_no_augment_keeps_an_augmented_diff_it_finds(run_dir) -> None:
 
 def test_both_entry_paths_prepare_the_run_dir_the_same_way(run_dir, monkeypatch) -> None:
     """The two --no-augment branches were once copy-paste mirrors of each
-    other, which is how they came to differ. Both route through the one
-    `serve_run`, so the PR path prepares the run dir the way the local
-    one does."""
+    other, which is how they came to differ. A PR's server prepares the
+    run dir with the same `ensure_augmented_diff` the local one does."""
     import json
 
-    from semantic_code_review.review import pr_flow, runner
+    from semantic_code_review.review import servers, stack_server
     from semantic_code_review.review.config import ReviewConfig
+    from semantic_code_review.review.session import ReviewSession
 
-    run_dir.meta.write_text(json.dumps({"url": "https://github.com/o/r/pull/7", "headRefOid": "abc"}), encoding="utf-8")
+    meta = {"number": 7, "url": "https://github.com/o/r/pull/7", "headRefOid": "abc"}
+    run_dir.meta.write_text(json.dumps(meta), encoding="utf-8")
     run_dir.raw_diff.write_text("diff --git a/a.py b/a.py\n", encoding="utf-8")
-    served: list[object] = []
-    monkeypatch.setattr(runner, "serve_review", lambda rd, *_a, **kw: served.append((rd, kw["counterpart"])))
+    monkeypatch.setattr(ReviewSession, "resume_pending_review", lambda _self: None)
+    cfg = ReviewConfig(runs_root=run_dir.path.parent, augment=False, open_browser=False)
+    server = stack_server.StackServer(
+        repo="o/r",
+        stack_number=None,
+        pr_number=7,
+        runs_root=run_dir.path.parent,
+        cfg=cfg,
+        config_for=lambda _rd: cfg,
+        argv=["pr", "o/r", "7", servers.SERVE_RUN_FLAG, run_dir.slug],
+    )
+    server.srv.start()
+    try:
+        assert server.open_run(run_dir) == "/pr/7"
+        assert server.srv.mounted("/pr/7").counterpart == "github"
+    finally:
+        server.srv.stop()
+        server.remove_records()
 
-    assert pr_flow.serve_pr_run(run_dir, lambda _rd: ReviewConfig(augment=False, open_browser=False), argv=()) == 0
-
-    assert served == [(run_dir, "github")]
     assert run_dir.augmented.read_text(encoding="utf-8") == "diff --git a/a.py b/a.py\n"

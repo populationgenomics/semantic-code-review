@@ -170,7 +170,7 @@ describe("the rail", () => {
     await start(2);
     rail().querySelectorAll<HTMLButtonElement>(".stack-rail-pick")[2].click();
     await vi.waitFor(() => expect(navigated).toEqual(["/pr/3/"]));
-    expect(calls).toEqual(["GET /stack", "POST /stack/open/3"]);
+    expect(calls).toEqual(["GET /stack", "POST /open/3"]);
     (rail().querySelector(".stack-rail-home") as HTMLButtonElement).click();
     expect(navigated).toEqual(["/pr/3/", "/"]);
   });
@@ -315,7 +315,7 @@ describe("a layer's slice", () => {
     await start(2);
     (Stack.renderSlice()!.querySelector(".stack-builds-on .stack-layer-open") as HTMLButtonElement).click();
     await vi.waitFor(() => expect(navigated).toEqual(["/pr/1/"]));
-    expect(calls).toContain("POST /stack/open/1");
+    expect(calls).toContain("POST /open/1");
   });
 
   test("is absent on the stack page, without a guide, and for a layer with no entry", async () => {

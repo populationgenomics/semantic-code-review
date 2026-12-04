@@ -8,7 +8,7 @@ Each session is mounted at a path prefix (ADR 0010): a single-run server
 mounts its one session at the root; a stack's server mounts each layer
 it has opened at ``/pr/<n>``. A request under a mount reaches that
 session with the prefix stripped, and each mount has its own SSE
-channel. The stack routes (``/stack``, ``/stack/open/<n>``) sit at the
+channel. The stack routes (``/stack``, ``/stack/refresh``) sit at the
 root, outside any mount, as does a stack server's own page: the stack
 page at ``/``, with an SSE channel of its own at ``/events``.
 
@@ -69,8 +69,8 @@ _CLOSE = object()
 #: match because the section id is in the path — it is passed straight
 #: to the session, which 404s on anything the document does not know.
 _EXPLAINER_SECTION_PREFIX = "/explainer/section/"
-#: `POST /stack/open/<pr>` — open a sibling layer's review (ADR 0010).
-_STACK_OPEN_PREFIX = "/stack/open/"
+#: `POST /open/<pr>` — mount a PR's review on this server (ADR 0010).
+_OPEN_PREFIX = "/open/"
 
 #: `GET /wait` without a `timeout`: the same 540 s `scr review --wait`
 #: defaults to, under the Bash tool's 600 s cap. The cap bounds a client
@@ -193,6 +193,9 @@ class ServerContext:
     prefs: PrefsStore
     #: Refreshes a mounted session from GitHub (ADR 0011).
     refresher: LayerRefresher
+    #: Mounts a PR's review (`POST /open/<n>`), on a server that mounts
+    #: PRs; None on a single-run server.
+    opener: Callable[[int], dict[str, Any]] | None = None
     #: The stack routes, on a stack's server; None elsewhere.
     stack: StackService | None = None
     #: The server's own record — what the stack record and a single-run
@@ -312,12 +315,20 @@ class _Handler(BaseHTTPRequestHandler):
         if m is not None:
             mount = self.ctx.mount_at(m.group(0))
             if mount is None:
-                self._json(404, {"error": f"#{m.group(1)} is not open on this server; open it from the stack rail"})
+                self._json(404, {"error": f"#{m.group(1)} is not open on this server"})
                 return None
             self._mount = mount
             return raw[m.end() :] or "/"
         mount = self.ctx.mount_at("")
         if mount is None:
+            only = self.ctx.all_mounts()
+            if raw in ("/", "/index.html") and len(only) == 1 and self.command == "GET":
+                # A server of one PR: its root is that PR's page.
+                self.send_response(302)
+                self.send_header("Location", only[0].prefix + "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
             self._json(404, {"error": "not found"})
             return None
         self._mount = mount
@@ -583,12 +594,13 @@ class _Handler(BaseHTTPRequestHandler):
         if raw == "/stack/refresh":
             self._dispatch(self._refresh_stack)
             return
-        if raw.startswith(_STACK_OPEN_PREFIX):
-            raw_pr = raw[len(_STACK_OPEN_PREFIX) :]
+        if raw.startswith(_OPEN_PREFIX) and self.ctx.opener is not None:
+            raw_pr = raw[len(_OPEN_PREFIX) :]
             if not raw_pr.isdigit():
                 self._json(400, {"error": f"not a PR number: {raw_pr!r}"})
                 return
-            self._dispatch(lambda: self._require_stack().open_layer(int(raw_pr)))
+            opener = self.ctx.opener
+            self._dispatch(lambda: opener(int(raw_pr)))
             return
         if raw == "/exit":
             # Respond BEFORE signalling shutdown so the caller's fetch resolves.
@@ -793,20 +805,25 @@ class ReviewServer:
         explainer: bool = False,
         stack: StackService | None = None,
         refresher: LayerRefresher | None = None,
+        opener: Callable[[int], dict[str, Any]] | None = None,
         prefs_path: Path | None = None,
     ) -> None:
         """`argv` is what `scr runs restart` re-executes (after the program
         name) to bring this server back — the serving process's own
         arguments, `--serve-run` included.
 
+        With `run_dir` the server is a single-run server, its session at
+        the root. Without, it mounts PRs at `/pr/<n>` through `opener`:
+        a stack's layers when `stack` is given, else one PR.
+
         Raises:
             ValueError: `run_dir` and `viewer_json` not given together,
-                or neither a run nor a stack to serve.
+                or neither a run nor an opener.
         """
         if (run_dir is None) != (viewer_json is None):
             raise ValueError("run_dir and viewer_json come together")
-        if run_dir is None and stack is None:
-            raise ValueError("a server serves a run, a stack, or both")
+        if run_dir is None and opener is None:
+            raise ValueError("a server serves a run, or mounts PRs through an opener")
         self.done_event = threading.Event()
         self._counterpart: Counterpart = counterpart
         self._argv = tuple(argv)
@@ -815,6 +832,7 @@ class ReviewServer:
             done_event=self.done_event,
             prefs=PrefsStore(prefs_path if prefs_path is not None else paths.default_viewer_prefs_path()),
             refresher=refresher if refresher is not None else LayerRefresher(),
+            opener=opener,
             stack=stack,
             last_activity=time.time(),
             stack_channel=Channel() if stack is not None and run_dir is None else None,
