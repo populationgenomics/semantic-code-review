@@ -75,6 +75,9 @@ body {
   background: var(--bg-alt); border-bottom: 1px solid var(--border);
   padding: 10px 16px; display: flex; gap: 14px; align-items: center;
   flex-wrap: wrap;
+  /* What sticks below the bar (the rail, the sidebar) is offset by 56px:
+     the bar is that tall whatever controls a page gives it. */
+  min-height: 56px; box-sizing: border-box;
 }
 /* The title is what gives way: it takes the row's leftover width and
    ellipsises, so the controls keep their line. Only below its floor
