@@ -242,7 +242,8 @@ function _renderRail(): void {
     return;
   }
   const chain = _el("ol", "stack-rail-chain");
-  for (const [i, layer] of _payload.layers.entries()) chain.appendChild(_railItem(layer, i + 1, open));
+  // The stack grows upward, as a commit graph does: its top layer first.
+  for (const [i, layer] of [..._payload.layers.entries()].reverse()) chain.appendChild(_railItem(layer, i + 1, open));
   _rail.appendChild(chain);
 }
 
@@ -429,8 +430,18 @@ function renderPage(): HTMLElement {
 
 function _renderLayers(doc: StackDocument, payload: StackPayload): HTMLElement {
   const now = new Map(payload.layers.map((l) => [l.number, l]));
+  const list = _layerList(doc.layers.length);
+  for (const entry of [...doc.layers].reverse()) list.appendChild(_documentRow(entry, now.get(entry.number)));
+  return list;
+}
+
+/** The list of `n` layers, top of the stack first: the stack grows
+ *  upward on the page as on the rail, and its rows count down to 1, the
+ *  bottom layer. */
+function _layerList(n: number): HTMLElement {
   const list = _el("ol", "stack-layers");
-  for (const entry of doc.layers) list.appendChild(_documentRow(entry, now.get(entry.number)));
+  list.setAttribute("reversed", "");
+  list.style.counterReset = `stack-layer ${n + 1}`;
   return list;
 }
 
@@ -460,8 +471,8 @@ function _weightBadge(entry: StackDocumentLayer): HTMLElement {
 
 /** The layers before any document exists: still the way between them. */
 function _renderBareLayers(payload: StackPayload): HTMLElement {
-  const list = _el("ol", "stack-layers");
-  for (const layer of payload.layers) list.appendChild(_layerRow(layer));
+  const list = _layerList(payload.layers.length);
+  for (const layer of [...payload.layers].reverse()) list.appendChild(_layerRow(layer));
   return list;
 }
 

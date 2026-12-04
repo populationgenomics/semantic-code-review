@@ -59,6 +59,12 @@ function serve(body: StackPayload, post?: (url: string) => Response): string[] {
   return calls;
 }
 
+/** The rail's `selector` elements in stack order, bottom layer first:
+ *  the rail draws the top of the stack first. */
+function railOf<T extends Element = HTMLElement>(selector: string): T[] {
+  return [...rail().querySelectorAll<T>(selector)].reverse();
+}
+
 let changes = 0;
 let navigated: string[] = [];
 
@@ -83,7 +89,7 @@ function rail(): HTMLElement {
 }
 
 function beads(): string[] {
-  return [...rail().querySelectorAll(".stack-bead")].map((b) => b.className.replace("stack-bead ", ""));
+  return railOf(".stack-bead").map((b) => b.className.replace("stack-bead ", ""));
 }
 
 describe("the rail", () => {
@@ -108,16 +114,22 @@ describe("the rail", () => {
 
   test("every bead's name says in words what it encodes", async () => {
     await start(2);
-    const names = [...rail().querySelectorAll(".stack-rail-pick")].map((b) => b.getAttribute("aria-label"));
+    const names = railOf(".stack-rail-pick").map((b) => b.getAttribute("aria-label"));
     expect(names[0]).toBe("1. #1 schema\nreviewed · merged · core weight\nDefines the case schema");
     expect(names[1]).toBe("2. #2 loader\nthis PR, processing · mechanical weight\nLoads cases from disk");
     expect(names[2]).toBe("3. #3 judge\nnot opened");
     expect(names[3]).toContain("reviewed at an earlier head");
   });
 
+  test("draws the top of the stack first, so the stack grows upward", async () => {
+    await start(2);
+    const drawn = [...rail().querySelectorAll(".stack-rail-pick")].map((b) => b.getAttribute("aria-label")?.split("\n")[0]);
+    expect(drawn.map((label) => label?.slice(0, 2))).toEqual(["4.", "3.", "2.", "1."]);
+  });
+
   test("hovering a bead shows the layer's row of the stack page, and leaving hides it", async () => {
     await start(2);
-    const picks = rail().querySelectorAll<HTMLElement>(".stack-rail-pick");
+    const picks = railOf(".stack-rail-pick");
     picks[0].dispatchEvent(new MouseEvent("mouseenter"));
     const card = document.querySelector(".stack-card") as HTMLElement;
     expect(card.parentElement).toBe(document.body);
@@ -137,7 +149,7 @@ describe("the rail", () => {
 
   test("marks the current layer's row, and the stack icon's on the stack page", async () => {
     await start(2);
-    const items = [...rail().querySelectorAll(".stack-rail-item")];
+    const items = railOf(".stack-rail-item");
     expect(items.map((li) => li.classList.contains("stack-rail-current"))).toEqual([false, true, false, false]);
     expect(items[1].querySelector(".stack-rail-pick")?.getAttribute("aria-current")).toBe("page");
     expect(rail().querySelector(".stack-rail-home")?.getAttribute("aria-current")).toBeNull();
@@ -152,7 +164,7 @@ describe("the rail", () => {
     (rail().querySelector(".stack-rail-toggle") as HTMLButtonElement).click();
     expect(rail().classList.contains("open")).toBe(true);
     expect(Prefs.get("scr-stack-rail-open")).toBe(true);
-    const rows = [...rail().querySelectorAll(".stack-rail-pick")].map(
+    const rows = railOf(".stack-rail-pick").map(
       (b) => `${b.querySelector(".stack-layer-number")?.textContent} ${b.querySelector(".stack-rail-summary")?.textContent}`,
     );
     expect(rows).toEqual(["#1 Defines the case schema", "#2 Loads cases from disk", "#3 judge", "#4 Wraps it in a command"]);
@@ -172,7 +184,7 @@ describe("the rail", () => {
   test("a bead opens its layer on the server and moves the tab; the icon goes to the stack page", async () => {
     const calls = serve(payload(), () => respond({ pr: 3, path: "/pr/3" }));
     await start(2);
-    rail().querySelectorAll<HTMLButtonElement>(".stack-rail-pick")[2].click();
+    railOf<HTMLButtonElement>(".stack-rail-pick")[2].click();
     await vi.waitFor(() => expect(navigated).toEqual(["/pr/3/"]));
     expect(calls).toEqual(["GET /stack", "POST /open/3"]);
     (rail().querySelector(".stack-rail-home") as HTMLButtonElement).click();
@@ -182,7 +194,7 @@ describe("the rail", () => {
   test("the current layer's bead opens nothing", async () => {
     const calls = serve(payload());
     await start(2);
-    rail().querySelectorAll<HTMLButtonElement>(".stack-rail-pick")[1].click();
+    railOf<HTMLButtonElement>(".stack-rail-pick")[1].click();
     expect(calls).toEqual(["GET /stack"]);
     expect(navigated).toEqual([]);
   });
@@ -192,7 +204,7 @@ describe("the rail", () => {
     await start(2);
     await Stack.openLayer(3);
     expect(navigated).toEqual([]);
-    const pick = rail().querySelectorAll<HTMLElement>(".stack-rail-pick")[2];
+    const pick = railOf(".stack-rail-pick")[2];
     expect(pick.getAttribute("aria-label")).toContain("could not fetch #3");
     pick.dispatchEvent(new MouseEvent("mouseenter"));
     expect(document.querySelector(".stack-card .explainer-error")?.textContent).toBe("could not fetch #3");
@@ -238,12 +250,17 @@ describe("the stack page", () => {
   test("weights and statuses carry a glyph and a word, and a missing entry says so", async () => {
     await start(null);
     const page = Stack.renderPage();
-    expect([...page.querySelectorAll(".stack-weight")].map((n) => n.textContent)).toEqual(["● core", "○ mechanical", "◐ supporting"]);
+    // Top of the stack first, counting down to the bottom layer: the stack grows upward.
+    const list = page.querySelector(".stack-layers") as HTMLElement;
+    expect([...list.querySelectorAll(".stack-layer-open")].map((n) => n.textContent)).toEqual(["#4", "#3", "#2", "#1"]);
+    expect(list.hasAttribute("reversed")).toBe(true);
+    expect(list.style.counterReset).toBe("stack-layer 5");
+    expect([...page.querySelectorAll(".stack-weight")].map((n) => n.textContent)).toEqual(["◐ supporting", "○ mechanical", "● core"]);
     expect([...page.querySelectorAll(".stack-status")].map((n) => n.textContent)).toEqual([
-      "✓ reviewed", "… processing", "○ not opened", "◐ reviewed at an earlier head",
+      "◐ reviewed at an earlier head", "○ not opened", "… processing", "✓ reviewed",
     ]);
     expect(page.textContent).toContain("No entry from the model for this layer.");
-    expect(page.querySelector(".stack-builds-on")?.textContent).toBe("Builds on #1");
+    expect(page.querySelector(".stack-builds-on")?.textContent).toBe("Builds on #2");
     expect(page.querySelector(".stack-revision-layers")?.textContent).toBe("#1 → #2 → #4");
     expect(page.querySelector(".stack-relation")?.textContent).toBe("later layers replace");
     expect(page.textContent).toContain("1 item the model named addressed nothing");

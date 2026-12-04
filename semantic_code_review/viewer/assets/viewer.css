@@ -2455,8 +2455,9 @@ span.explainer-ref:hover { text-decoration: none; }
 .stack-slice .stack-builds-on { margin: 0 0 20px; }
 .stack-slice-reason { font-size: 13px; color: var(--fg-muted); }
 .stack-slice-relation { margin: 4px 0 0; font-family: var(--ui); font-size: 13px; color: var(--fg-muted); }
-.stack-layers { list-style: none; padding: 0; margin: 16px 0 24px; counter-reset: stack-layer; }
-.stack-layer { counter-increment: stack-layer; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.stack-layers { list-style: none; padding: 0; margin: 16px 0 24px; }
+/* Counts down: the list is top of the stack first, and sets its own start. */
+.stack-layer { counter-increment: stack-layer -1; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .stack-layer-head {
   font-family: var(--ui); font-size: 14px;
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px;

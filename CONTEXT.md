@@ -1029,7 +1029,7 @@ tree.
 
 Every page of a stack's server shows one subject, the stack or one
 layer, and carries the stack rail (`viewer/assets/stack.ts`) as the
-layout's first cell: the stack icon, then a bead per layer, bottom of
+layout's first cell: the stack icon, then a bead per layer, top of
 the stack first. A bead's fill is the layer's review status, its shape
 whether the PR is open (round) or merged/closed (square), its size the
 document's review weight; the tooltip says all three in words. Closed
