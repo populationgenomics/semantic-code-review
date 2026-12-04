@@ -984,10 +984,28 @@ generating the document when it starts, if it is missing or stale
 after that. Its root serves `GET /stack` (the layers with each one's
 review status — `reviewed`, `processing`, `open`, `reviewed-earlier`,
 `not-opened` — the document, and whether it is stale, `generating`, or
-failed with `error`), `POST /stack` (generate, one at a time) and
+failed with `error`), `POST /stack/refresh` and
 `POST /stack/open/<n>`, all through `StackService` (`review/stack.py`).
-Stack-wide SSE frames (`stack`, `stack-status`) go to every channel
-unbuffered: they are snapshots a tab fetches fresh on load.
+The stack-wide SSE frame (`stack-status`) goes to every channel
+unbuffered: a tab fetches the stack fresh on load.
+
+**Refresh** (ADR 0011) re-reads a page's subject from GitHub: one
+control in the top bar of every page whose counterpart is GitHub
+(`viewer/assets/refresh.ts`). `POST /stack/refresh` re-reads the stack
+and starts a generation only when the document is missing or stale; no
+layer is re-reviewed. `POST <mount>/refresh` (`review/refresh.py`,
+`LayerRefresher`) reads the PR's head and state. Head unmoved:
+`ReviewSession.refresh` merges the PR's review comments into the store
+(`CommentStore.merge_upstream` — upstream comments added, updated,
+dropped; the reviewer's own never written), takes over the pending
+review as at start, records the state, and publishes `refreshed`; no
+tokens. Head moved: on a stack's server a run at the new head is
+mounted at the same prefix (`StackService.reopen_layer`,
+`StackServer.replace_run`) and the old session's tabs get `moved` and
+reload; it is refused while the old head is still augmenting or the old
+session holds the reviewer's own comments (the 409 lists them as
+`blocking`). A single-run server does not replace its mount: a moved
+head is refused with "run `scr pr` again".
 
 Every page of a stack's server shows one subject, the stack or one
 layer, and carries the stack rail (`viewer/assets/stack.ts`) as the
