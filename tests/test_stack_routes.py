@@ -17,7 +17,7 @@ import pytest
 from semantic_code_review import paths
 from semantic_code_review.augment import stack_doc_schema
 from semantic_code_review.fetch import github_stack
-from semantic_code_review.review import servers, stack_server, stream
+from semantic_code_review.review import carry, servers, stack_server, stream
 from semantic_code_review.review import stack as stack_routes
 from semantic_code_review.review.config import ReviewConfig
 from semantic_code_review.review.server import ReviewServer
@@ -467,7 +467,7 @@ def test_replace_run_swaps_the_mount_and_sends_the_old_tabs_on(tmp_path, monkeyp
         old_mount = server.srv.ctx.mounts["/pr/2"]
         q: queue.Queue = queue.Queue()
         old_mount.channel.subscribers.append(q)
-        assert server.replace_run(new) == "/pr/2"
+        assert server.replace_run(new) == carry.Carried(placed=0, unplaced=0)
         assert server.srv.mounted("/pr/2").run_dir.slug == new.slug
         ev = q.get(timeout=5)
         assert (ev.event_type, ev.payload, ev.id) == ("moved", {"run_id": new.slug}, None)
@@ -476,7 +476,7 @@ def test_replace_run_swaps_the_mount_and_sends_the_old_tabs_on(tmp_path, monkeyp
         assert stream.read_server_info(new).url == server.srv.url() + "/pr/2"
         assert _get(f"{server.srv.url()}/pr/2/health")[1]["run_id"] == new.slug
         # Replacing a run with itself is nothing.
-        assert server.replace_run(new) == "/pr/2"
+        assert server.replace_run(new) == carry.Carried(placed=0, unplaced=0)
     finally:
         server.srv.stop()
         server.remove_records()
@@ -574,7 +574,15 @@ def test_a_moved_head_is_followed_onto_the_same_mount(tmp_path, monkeypatch) -> 
     try:
         server.open_run(old)
         session = server.srv.mounted("/pr/5")
-        assert server._follow("/pr/5", session) == new.slug
+        for run_dir, text in ((old, "keep_this_line()\ndrop_this_line()\n"), (new, "# moved\nkeep_this_line()\n")):
+            run_dir.head.mkdir()
+            (run_dir.head / "a.py").write_text(text, encoding="utf-8")
+        for cid, line in (("kept", 1), ("lost", 2)):
+            session.upsert_comment({"id": cid, "file": "a.py", "side": "new", "line": line, "body": cid})
+        assert server._follow("/pr/5", session) == {"run_id": new.slug, "placed": 1, "unplaced": 1}
+        # The reviewer's comments went with the head (ADR 0012).
+        carried = {c.id: (c.line, c.unplaced) for c in server.srv.mounted("/pr/5").store.all()}
+        assert carried == {"kept": (2, False), "lost": (2, True)}
         assert server.srv.mounted("/pr/5").run_dir.slug == new.slug
     finally:
         server.srv.stop()

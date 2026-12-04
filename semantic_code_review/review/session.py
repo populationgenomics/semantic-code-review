@@ -638,6 +638,36 @@ class ReviewSession:
             self._publish_comment(c)
         return {"ok": True, "resolved": resolved, "comment_ids": [c.id for c in changed]}
 
+    def place_comment(self, comment_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Give an unplaced comment a line at this head, by the
+        reviewer's hand (ADR 0012); its unplaced replies go with it. One
+        the pending review holds is delivered again from the new line.
+
+        Wire format: `{ "file": str, "side": "old" | "new", "line": int }`.
+
+        Raises:
+            ReviewSessionError: 400 — a malformed payload.
+            CommentNotFound: 404. CommentStateError: 409 — not unplaced.
+        """
+        file, side, line = payload.get("file"), payload.get("side"), payload.get("line")
+        if not isinstance(file, str) or not file or side not in ("old", "new"):
+            raise ReviewSessionError(400, "place needs a file and a side of old or new")
+        if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+            raise ReviewSessionError(400, "place needs a line of 1 or more")
+        changed = self.store.place(comment_id, file=file, side=side, line=line, by_hand=True)
+        for c in changed:
+            self._publish_comment(c)
+        extra = self._counterpart_notified() if any(c.delivery == "sent" for c in changed) else {}
+        return {"ok": True, "comment_ids": [c.id for c in changed], **extra}
+
+    def deliver_carried(self) -> None:
+        """Deliver what a carry left sent: comments of the pending review
+        placed at this head, and the deletions of what they were (ADR
+        0012). A refusal leaves them unsent, as after any Send.
+        """
+        if self._github is not None and self.store.undelivered():
+            self._flush_to_github()
+
     def _publish_comment(self, c: comments.Comment) -> None:
         self._publish("comment", c.model_dump())
 
@@ -686,7 +716,9 @@ class ReviewSession:
             for cid in resumed.reclaimed:
                 # A comment this run already holds as the reviewer's needs
                 # nothing; one the ingest recorded as upstream is theirs.
-                if self.store.get(cid).source == "github":
+                # (`find`: a carried comment's tombstone is among them.)
+                held = self.store.find(cid)
+                if held is not None and held.source == "github":
                     self._publish_comment(self.store.reclaim(cid))
             self._unanchored = resumed.unanchored
             log.info(
@@ -735,23 +767,6 @@ class ReviewSession:
         }
         self._publish("refreshed", result, buffer=False)
         return result
-
-    def reviewer_comments(self) -> list[dict[str, Any]]:
-        """The comments only this run holds or only the reviewer can see:
-        drafts, comments in the pending review, and withdrawals GitHub
-        has not been told of. What a moved head would leave behind.
-        """
-        return [
-            {
-                "id": c.id,
-                "file": c.file,
-                "side": c.side,
-                "line": c.line,
-                "body": c.body,
-                "delivery": "withdrawn" if c.withdrawn else c.delivery,
-            }
-            for c in self.store.reviewers()
-        ]
 
     def reconcile(self) -> dict[str, Any]:
         """Re-derive where every comment GitHub was told about stands, from
@@ -807,9 +822,10 @@ class ReviewSession:
             ReviewSessionError: 409 — the counterpart is Claude; 400 — a
                 malformed payload; 409 with `submitted_url` — the
                 reconcile found the review already published from GitHub;
-                409 with `unsent` — a comment GitHub does not hold as it
-                stands, named, so nothing is published that the reviewer
-                believes is in it.
+                409 with `unplaced` — comments carried from an earlier head
+                with no line at this one (ADR 0012); 409 with `unsent` —
+                a comment GitHub does not hold as it stands, named, so
+                nothing is published that the reviewer believes is in it.
             GitHubRefused: 502 — GitHub refused the reconcile or the submit.
         """
         if self._github is None:
@@ -826,6 +842,15 @@ class ReviewSession:
                 self._publish("pending-review", self.pending_review_state())
                 raise ReviewSessionError(
                     409, "the review was already submitted on GitHub", submitted_url=outcome.published_url
+                )
+            unplaced = self.store.unplaced()
+            if unplaced:
+                n = len(unplaced)
+                raise ReviewSessionError(
+                    409,
+                    f"{n} comment{'s have' if n != 1 else ' has'} no line at this head; place or delete "
+                    f"{'them' if n != 1 else 'it'} first",
+                    unplaced=[c.id for c in unplaced],
                 )
             unsent = self._unsent()
             if unsent:

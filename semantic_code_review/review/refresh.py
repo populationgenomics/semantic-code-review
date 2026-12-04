@@ -4,8 +4,8 @@
 head that has not moved refreshes the session in place
 (`ReviewSession.refresh`: upstream comments merged, the pending review
 taken over again); a head that has moved is followed — a run at the new
-head mounted at the same prefix — where the server can do that and the
-old session holds nothing of the reviewer's that the move would strand.
+head mounted at the same prefix, the reviewer's comments carried to it
+(ADR 0012) — where the server can do that.
 """
 
 from __future__ import annotations
@@ -20,8 +20,9 @@ from . import comments
 from .session import ReviewSession, ReviewSessionError
 
 #: Mount a run at the PR's current head in place of the session at a
-#: prefix; returns the new run's id.
-Follow = Callable[[str, ReviewSession], str]
+#: prefix, carrying the reviewer's comments to it; returns the new run's
+#: id and how many comment threads were placed and left unplaced.
+Follow = Callable[[str, ReviewSession], dict[str, object]]
 
 
 class LayerRefresher:
@@ -53,17 +54,16 @@ class LayerRefresher:
     def refresh(self, prefix: str, session: ReviewSession) -> dict[str, object]:
         """Refresh the session mounted at `prefix`. Answers
         `ReviewSession.refresh`'s result (`moved` false), or `moved`
-        true with the new `head_sha` and `run_id` once the mount holds
-        the run at the new head.
+        true with the new `head_sha`, `run_id`, and how many of the
+        reviewer's comment threads were `placed` and left `unplaced`,
+        once the mount holds the run at the new head.
 
         Raises:
             ReviewSessionError: 409 — the counterpart is Claude; another
                 refresh of this mount is running (`retry`); or the head
                 moved and cannot be followed: the server does not
-                replace mounts, the earlier head is still being
-                reviewed, or the session holds the reviewer's own
-                comments (`blocking` lists them). 502 — GitHub could
-                not be asked.
+                replace mounts, or the earlier head is still being
+                reviewed. 502 — GitHub could not be asked.
         """
         if session.counterpart != "github":
             raise ReviewSessionError(409, "this review's counterpart is Claude; there is nothing to refresh")
@@ -95,15 +95,7 @@ class LayerRefresher:
             raise ReviewSessionError(
                 409, f"{moved}, and the review of {head_sha[:8]} is still running; refresh once it has finished"
             )
-        held = session.reviewer_comments()
-        if held:
-            raise ReviewSessionError(
-                409,
-                f"{moved}; send and submit, or discard, your {len(held)} comment(s) on {head_sha[:8]} first",
-                blocking=held,
-                head_sha=now.head_sha,
-            )
-        return {"moved": True, "head_sha": now.head_sha, "run_id": self._follow(prefix, session)}
+        return {"moved": True, "head_sha": now.head_sha, **self._follow(prefix, session)}
 
 
 __all__ = ["Follow", "LayerRefresher"]

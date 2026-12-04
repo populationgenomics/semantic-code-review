@@ -80,7 +80,7 @@ _WAIT_MAX_TIMEOUT = 3600.0
 
 #: `POST /comments/<id>/<action>` — the lifecycle gestures on one comment.
 #: `send-all` is not an id and is matched before this.
-_COMMENT_ACTION_RE = re.compile(r"/comments/(?P<id>[^/]+)/(?P<action>send|resolve|unresolve)")
+_COMMENT_ACTION_RE = re.compile(r"/comments/(?P<id>[^/]+)/(?P<action>send|resolve|unresolve|place)")
 
 
 def _parse_last_event_id(raw: str | None) -> int:
@@ -698,12 +698,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def _handle_comment_action(self, raw_id: str, action: str) -> None:
-        """`POST /comments/<id>/{send,resolve,unresolve}`. The id is a path
+        """`POST /comments/<id>/{send,resolve,unresolve,place}`. The id is a path
         segment, so decoding it is the transport's job.
         """
         comment_id = urllib.parse.unquote(raw_id)
         session = self._mount.session
-        if action == "send":
+        if action == "place":
+            payload = self._body()
+            if payload is not None:
+                self._dispatch(lambda: session.place_comment(comment_id, payload))
+        elif action == "send":
             self._dispatch(lambda: session.send_comment(comment_id))
         elif action == "resolve":
             self._dispatch(lambda: session.set_thread_resolved(comment_id, True))

@@ -159,9 +159,9 @@ class _Pr:
         assert head_sha == HEAD
         return self.comments
 
-    def follow(self, prefix: str, _session: object) -> str:
+    def follow(self, prefix: str, _session: object) -> dict[str, object]:
         self.followed.append(prefix)
-        return "o-r-pr7-bbbbbbbb"
+        return {"run_id": "o-r-pr7-bbbbbbbb", "placed": 1, "unplaced": 2}
 
     def refresher(self, *, follows: bool = True) -> refresh.LayerRefresher:
         return refresh.LayerRefresher(
@@ -196,23 +196,19 @@ def test_a_moved_head_is_followed_when_nothing_would_be_left_behind(pr_run: path
     h, pr = _seeded(pr_run, _ingested("gh-1")), _Pr()
     pr.now = github.PrNow(head_sha=MOVED, state="open")
     result = pr.refresher().refresh("/pr/7", h.session)
-    assert result == {"moved": True, "head_sha": MOVED, "run_id": "o-r-pr7-bbbbbbbb"}
+    assert result == {"moved": True, "head_sha": MOVED, "run_id": "o-r-pr7-bbbbbbbb", "placed": 1, "unplaced": 2}
     assert pr.followed == ["/pr/7"]
     # Nothing was asked of the old head's session.
     assert h.sink.calls == []
 
 
-def test_a_moved_head_is_refused_while_the_reviewer_holds_comments(pr_run: paths.RunDir) -> None:
+def test_a_moved_head_is_followed_whatever_the_reviewer_holds(pr_run: paths.RunDir) -> None:
     h, pr = _Harness(pr_run), _Pr()
     h.session.upsert_comment(_note("draft"))
-    h.session.upsert_comment(_note("sent", body="in the pending review"))
-    h.session.send_comment("sent")
     pr.now = github.PrNow(head_sha=MOVED, state="open")
-    e = _refusal(lambda: pr.refresher().refresh("/pr/7", h.session))
-    assert e.status == 409
-    assert "your 2 comment(s) on aaaaaaaa first" in str(e)
-    assert [(b["id"], b["delivery"]) for b in e.body()["blocking"]] == [("draft", "draft"), ("sent", "delivered")]
-    assert pr.followed == []
+    result = pr.refresher().refresh("/pr/7", h.session)
+    assert (result["moved"], result["placed"], result["unplaced"]) == (True, 1, 2)
+    assert pr.followed == ["/pr/7"]
 
 
 def test_a_moved_head_is_refused_mid_review_and_where_mounts_are_not_replaced(pr_run: paths.RunDir) -> None:

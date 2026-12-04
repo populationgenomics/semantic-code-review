@@ -37,7 +37,7 @@ from ..augment.prompts import PROMPT_VERSION
 from ..cache.store import CacheStore
 from ..fetch import github_stack, materialize_github_pr_run
 from ..viewer.build_json import build_pending_viewer_json
-from . import identity, pending_review, refresh, runner, servers
+from . import carry, identity, pending_review, refresh, runner, servers
 from . import stack as stack_routes
 from .config import ReviewConfig
 from .server import ReviewServer
@@ -152,15 +152,15 @@ class StackServer:
         except git_ops.GhError as e:
             raise stack_routes.StackError(502, f"could not fetch #{pr_number}: {e}") from e
 
-    def _follow(self, _prefix: str, session: ReviewSession) -> str:
+    def _follow(self, _prefix: str, session: ReviewSession) -> dict[str, object]:
         """`refresh.Follow`: the mounted PR's run at its current head, in
         place of `session`.
         """
         meta = json.loads(session.run_dir.meta.read_text(encoding="utf-8"))
         with self._opening:
             run_dir = self._materialize(int(meta["number"]))
-            self.replace_run(run_dir)
-        return run_dir.slug
+            carried = self.replace_run(run_dir)
+        return {"run_id": run_dir.slug, "placed": carried.placed, "unplaced": carried.unplaced}
 
     def _prefix_processing(self, prefix: str) -> bool:
         with self._lock:
@@ -176,10 +176,12 @@ class StackServer:
         with self._lock:
             return pr_number in self._processing
 
-    def replace_run(self, run_dir: paths.RunDir) -> str:
-        """Mount `run_dir` where its layer is mounted now, in place of
-        that session; the old session's tabs are sent to it once it is
-        up. A layer mounted as `run_dir` already is left as it is.
+    def replace_run(self, run_dir: paths.RunDir) -> carry.Carried:
+        """Mount `run_dir` where its PR is mounted now, in place of that
+        session, with the reviewer's comments carried to it (ADR 0012);
+        the old session's tabs are sent to it once it is up. A PR
+        mounted as `run_dir` already is left as it is. Returns what the
+        carry placed and left unplaced.
 
         Raises:
             ValueError: `run_dir` is not a PR run, or its layer is not
@@ -191,20 +193,26 @@ class StackServer:
         if held is None:
             raise ValueError(f"#{meta['number']} is not mounted")
         if held.run_dir.slug == run_dir.slug:
-            return prefix
+            return carry.Carried(placed=0, unplaced=0)
+        # Before the mount: the new session resumes the pending review
+        # against a store that already holds what the reviewer wrote.
+        carried = carry.carry(held.store, held.run_dir, run_dir)
         old = self.srv.unmount(prefix)
         try:
             self.open_run(run_dir)
         except Exception:
             self.srv.restore(old)
             raise
+        session = self.srv.mounted(prefix)
+        assert session is not None
+        session.deliver_carried()
         old_record = old.session.run_dir.server_json
         with self._lock:
             self._records = [r for r in self._records if r != old_record]
         old_record.unlink(missing_ok=True)
         self.srv.retire(old, run_id=run_dir.slug)
         self.srv.publish_all("stack-status", {"pr": int(meta["number"])})
-        return prefix
+        return carried
 
     def open_run(self, run_dir: paths.RunDir) -> str:
         """Mount `run_dir`'s session, record it, and start its

@@ -31,6 +31,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from .. import errors
+from . import placing
 
 CommentSource = Literal["local", "github", "claude"]
 
@@ -136,6 +137,14 @@ class Comment(BaseModel):
     # should know (its pending twin was deleted there, so it is a draft
     # again). Cleared by the next Send.
     notice: str | None = None
+    # Where the comment was written, when that is not where it is now:
+    # carried from an earlier head and placed by its line's text (ADR
+    # 0012). Null once the reviewer has edited or placed it.
+    origin: placing.Origin | None = None
+    # Carried from an earlier head with no line found for it: shown in
+    # the palette rather than the diff, never sent, and Submit refuses
+    # while one exists. `file` / `side` / `line` are where it was.
+    unplaced: bool = False
 
     @property
     def is_writable(self) -> bool:
@@ -147,7 +156,7 @@ class Comment(BaseModel):
 
     @property
     def is_draft(self) -> bool:
-        return self.source == "local" and not self.withdrawn and self.delivery == "draft"
+        return self.source == "local" and not self.withdrawn and self.delivery == "draft" and not self.unplaced
 
     @property
     def is_undelivered(self) -> bool:
@@ -248,12 +257,17 @@ class CommentStore:
                 c.deliveries = 0
                 c.batch_no = None
                 c.withdrawn = False
+                c.unplaced = False
+                c.origin = None
             else:
                 data = existing.model_dump()
                 data.update({k: v for k, v in payload.items() if k in {"body", "line", "side", "file"}})
                 data["updated_at"] = now
-                if existing.delivery == "delivered":
-                    data["delivery"] = "draft"
+                if not existing.unplaced:
+                    # Edited where it stands: the reviewer has seen where it landed.
+                    data["origin"] = None
+                    if existing.delivery == "delivered":
+                        data["delivery"] = "draft"
                 c = Comment.model_validate(data)
             self._items[c.id] = c
             self._flush_locked()
@@ -443,6 +457,94 @@ class CommentStore:
                 self._flush_locked()
             return merge
 
+    def carry_in(self, carried: list[Comment]) -> list[Comment]:
+        """Take in the reviewer's comments from a run of the same PR at
+        an earlier head (ADR 0012), as they are given. One this store
+        already holds as the reviewer's is left alone, so a carry can
+        be repeated. One GitHub listed to this run's ingest — the
+        reviewer's own pending comment, recorded as upstream under
+        another id — is replaced by the carried one, and replies to it
+        follow. Returns the comments taken in.
+        """
+        with self._lock:
+            taken: list[Comment] = []
+            for c in carried:
+                held = self._items.get(c.id)
+                if held is not None and held.source == "local":
+                    continue
+                twins = [t for t in self._items.values() if c.node_id and t.node_id == c.node_id and t.id != c.id]
+                for twin in twins:
+                    del self._items[twin.id]
+                    for other in list(self._items.values()):
+                        if other.in_reply_to_id == twin.id:
+                            self._items[other.id] = other.model_copy(update={"in_reply_to_id": c.id})
+                self._items[c.id] = c
+                taken.append(c)
+            if taken:
+                self._flush_locked()
+            return taken
+
+    def unplaced(self) -> list[Comment]:
+        """Every comment with no line at this head, in store order."""
+        with self._lock:
+            return [c for c in self._ordered_locked() if c.unplaced and not c.withdrawn]
+
+    def place(self, comment_id: str, *, file: str, side: str, line: int, by_hand: bool) -> list[Comment]:
+        """Give an unplaced comment a line at this head (ADR 0012); its
+        unplaced replies take the same line. Returns the comments
+        changed, the root first.
+
+        A comment the pending review holds cannot be moved on GitHub:
+        it is sent again from its new line, and a withdrawn tombstone
+        is left to delete the pending comment it was. `by_hand` drops
+        the origin, which otherwise stays as the mark that the comment
+        was moved.
+
+        Raises:
+            CommentNotFound: no such comment.
+            CommentStateError: the comment is not unplaced.
+        """
+        with self._lock:
+            root = self._items.get(comment_id)
+            if root is None or root.withdrawn:
+                raise CommentNotFound(f"comment {comment_id} not found")
+            if not root.unplaced:
+                raise CommentStateError(f"comment {comment_id} already has a line")
+            thread = [root] + [
+                c
+                for c in self._ordered_locked()
+                if c.id != root.id and c.unplaced and not c.withdrawn and self._root_of_locked(c).id == root.id
+            ]
+            now = time.time()
+            batch_no = self._next_batch_no_locked() if any(c.node_id and c.is_writable for c in thread) else None
+            changed: list[Comment] = []
+            for c in thread:
+                data = c.model_dump()
+                data.update({"file": file, "side": side, "line": line, "unplaced": False, "updated_at": now})
+                data.update({"head_line": None, "anchor_status": None, "commit_id": None})
+                if by_hand:
+                    data["origin"] = None
+                if c.node_id and c.is_writable:
+                    gone = c.model_copy(
+                        update={
+                            "id": f"{c.id}~moved-{int(now * 1000):x}",
+                            "withdrawn": True,
+                            "unplaced": False,
+                            "delivery": "sent",
+                            "batch_no": batch_no,
+                            "in_reply_to_id": None,
+                        }
+                    )
+                    self._items[gone.id] = gone
+                    data.update(
+                        {"node_id": None, "thread_id": None, "deliveries": 0, "delivery": "sent", "batch_no": batch_no}
+                    )
+                placed = Comment.model_validate(data)
+                self._items[c.id] = placed
+                changed.append(placed)
+            self._flush_locked()
+            return changed
+
     def reviewers(self) -> list[Comment]:
         """Every comment that is the reviewer's own and not yet upstream:
         drafts, sent and delivered ones, and withdrawn tombstones.
@@ -626,6 +728,8 @@ class CommentStore:
                 raise ReadOnlyCommentError(f"comment {comment_id} is from {c.source}; not sendable")
             if c.delivery != "draft":
                 raise CommentStateError(f"comment {comment_id} is {c.delivery}, not a draft")
+            if c.unplaced:
+                raise CommentStateError(f"comment {comment_id} has no line at this head; place it first")
             batch_no = self._next_batch_no_locked()
             sent = self._mark_sent_locked(c, batch_no)
             self._flush_locked()
