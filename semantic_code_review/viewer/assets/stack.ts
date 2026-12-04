@@ -438,12 +438,16 @@ function _renderLayers(doc: StackDocument, payload: StackPayload): HTMLElement {
  *  what it builds on. `layer` is absent when the stack no longer holds it. */
 function _documentRow(entry: StackDocumentLayer, layer: StackLayer | undefined): HTMLElement {
   const li = layer ? _layerRow(layer) : _goneRow(entry);
-  if (entry.weight) li.querySelector(".stack-layer-head")?.appendChild(_weightBadge(entry));
+  const marks = li.querySelector(".stack-layer-marks") ?? _el("div", "stack-layer-marks");
+  if (entry.weight) marks.appendChild(_weightBadge(entry));
   if (entry.contribution) li.appendChild(_markdown(entry.contribution, "stack-layer-body"));
   else li.appendChild(_el("p", "explainer-status", "No entry from the model for this layer."));
   if (entry.builds_on.length > 0) {
     li.appendChild(_el("p", "stack-builds-on", `Builds on ${entry.builds_on.map((n) => `#${n}`).join(", ")}`));
   }
+  // The marks close the block, on a line of their own: beside the
+  // title they take its width and the title wraps.
+  if (marks.childElementCount > 0) li.appendChild(marks);
   return li;
 }
 
@@ -466,12 +470,14 @@ function _layerRow(layer: StackLayer): HTMLElement {
   const head = _el("div", "stack-layer-head");
   head.appendChild(_layerLink(layer.number));
   head.appendChild(_el("span", "stack-layer-title", layer.title));
-  head.appendChild(_statusBadge(layer));
-  if (layer.state !== "open") head.appendChild(_el("span", "stack-layer-state", layer.state));
   li.appendChild(head);
   if (_opening === layer.number) li.appendChild(_el("p", "explainer-status", `Opening #${layer.number}…`));
   const err = _openErrors[layer.number];
   if (err) li.appendChild(_el("p", "explainer-status explainer-error", err));
+  const marks = _el("div", "stack-layer-marks");
+  marks.appendChild(_statusBadge(layer));
+  if (layer.state !== "open") marks.appendChild(_el("span", "stack-layer-state", layer.state));
+  li.appendChild(marks);
   return li;
 }
 
@@ -494,8 +500,10 @@ function _goneRow(entry: StackDocumentLayer): HTMLElement {
   const head = _el("div", "stack-layer-head");
   head.appendChild(_el("span", "stack-layer-number", `#${entry.number}`));
   head.appendChild(_el("span", "stack-layer-title", entry.title));
-  head.appendChild(_el("span", "stack-layer-state", "no longer in the stack"));
   li.appendChild(head);
+  const marks = _el("div", "stack-layer-marks");
+  marks.appendChild(_el("span", "stack-layer-state", "no longer in the stack"));
+  li.appendChild(marks);
   return li;
 }
 

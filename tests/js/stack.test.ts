@@ -121,13 +121,17 @@ describe("the rail", () => {
     picks[0].dispatchEvent(new MouseEvent("mouseenter"));
     const card = document.querySelector(".stack-card") as HTMLElement;
     expect(card.parentElement).toBe(document.body);
-    expect(card.querySelector(".stack-layer-head")?.textContent).toBe("1.#1schema✓ reviewedmerged● core");
+    expect(card.querySelector(".stack-layer-head")?.textContent).toBe("1.#1schema");
+    // The marks close the block, on a line of their own, so the title does not wrap around them.
+    expect(card.querySelector(".stack-layer")?.lastElementChild?.className).toBe("stack-layer-marks");
+    expect(card.querySelector(".stack-layer-marks")?.textContent).toBe("✓ reviewedmerged● core");
     expect(card.querySelector(".stack-layer-body")?.textContent?.trim()).toBe("The schema.");
     picks[0].dispatchEvent(new MouseEvent("mouseleave"));
     expect(document.querySelector(".stack-card")).toBeNull();
     // A layer the guide has no entry for still has its row; focus shows it too.
     picks[2].dispatchEvent(new FocusEvent("focus"));
-    expect(document.querySelector(".stack-card .stack-layer-head")?.textContent).toBe("3.#3judge○ not opened");
+    expect(document.querySelector(".stack-card .stack-layer-head")?.textContent).toBe("3.#3judge");
+    expect(document.querySelector(".stack-card .stack-layer-marks")?.textContent).toBe("○ not opened");
     expect(document.querySelectorAll(".stack-card")).toHaveLength(1);
   });
 

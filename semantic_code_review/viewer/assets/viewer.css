@@ -2471,7 +2471,14 @@ span.explainer-ref:hover { text-decoration: none; }
 }
 .stack-layer-open:hover { text-decoration: underline; }
 .stack-layer-number { font-family: var(--mono); font-size: 13px; }
-.stack-layer-title { font-weight: 600; }
+/* The title shares the number's line and wraps within itself. */
+.stack-layer-title { font-weight: 600; flex: 1 1 0; min-width: 12ch; }
+/* Status, state and weight: a line of their own, closing the block. */
+.stack-layer-marks {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px;
+  margin: 8px 0 0 calc(2.2ch + 10px); font-family: var(--ui); font-size: 14px;
+}
+.stack-card .stack-layer-marks, .stack-slice .stack-layer-marks { margin-left: 0; }
 .stack-layer-state, .stack-weight {
   font-size: 12px; color: var(--fg-muted);
   border: 1px solid var(--border); border-radius: 10px; padding: 0 8px;
@@ -2575,8 +2582,6 @@ span.explainer-ref:hover { text-decoration: none; }
 .stack-card .stack-layer { list-style: none; padding: 0; border: none; }
 .stack-card .stack-layer-head::before { content: none; }
 .stack-card-pos { color: var(--fg-dim); }
-/* The title shares the number's line and wraps within itself. */
-.stack-card .stack-layer-title { flex: 1 1 0; min-width: 12ch; }
 .stack-card .stack-layer-body {
   margin: 8px 0 0; font-family: var(--serif); font-size: 15px; line-height: 1.55;
 }
