@@ -2529,7 +2529,6 @@ span.explainer-ref:hover { text-decoration: none; }
    full width, with its icon or bead centred on the same 22px axis the
    string runs down. The current row carries a bar on the rail's edge. */
 .stack-rail-head { display: flex; align-items: stretch; margin-bottom: 6px; }
-.stack-rail:not(.open) .stack-rail-head { flex-direction: column; }
 .stack-rail-home, .stack-rail-toggle, .stack-rail-pick {
   background: transparent; border: none; border-radius: 0; color: var(--fg); cursor: pointer; font: inherit;
 }
@@ -2551,7 +2550,9 @@ span.explainer-ref:hover { text-decoration: none; }
   font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .stack-rail-toggle { flex: 0 0 auto; color: var(--fg-muted); font-size: 15px; line-height: 1; padding: 0 10px; }
-.stack-rail:not(.open) .stack-rail-toggle { height: 22px; padding: 0; }
+/* Closed, the toggle shares the icon's row: what is left of the rail beside it. */
+.stack-rail:not(.open) .stack-rail-home { flex: 0 0 33px; padding: 0 0 0 11px; gap: 0; }
+.stack-rail:not(.open) .stack-rail-toggle { flex: 1 1 auto; padding: 0; font-size: 12px; }
 .stack-rail-note { font-size: 12px; color: var(--fg-muted); margin: 4px 12px; }
 .stack-rail-chain { list-style: none; margin: 0; padding: 0; position: relative; }
 /* The string: one line through every bead's centre. */
@@ -2563,8 +2564,14 @@ span.explainer-ref:hover { text-decoration: none; }
   display: flex; align-items: center; gap: 8px; width: 100%;
   padding: 0 8px 0 14px; height: 24px; text-align: left; position: relative;
 }
-.stack-rail-current > .stack-rail-pick, .stack-rail-home.stack-rail-current {
+.stack-rail-current > .stack-rail-pick, .stack-rail-head.stack-rail-current {
   background: var(--box); box-shadow: inset 3px 0 0 var(--accent);
+}
+/* The head's bar is drawn over its buttons, whose hover would cover it. */
+.stack-rail-head { position: relative; }
+.stack-rail-head.stack-rail-current::after {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+  background: var(--accent); pointer-events: none;
 }
 .stack-rail .stack-layer-number { flex: 0 0 auto; color: var(--fg-muted); font-size: 12px; }
 .stack-rail-summary {

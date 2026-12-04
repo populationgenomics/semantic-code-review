@@ -228,7 +228,8 @@ function _renderRail(): void {
   const open = _railOpen();
   _rail.classList.toggle("open", open);
   _rail.replaceChildren();
-  const head = _el("div", "stack-rail-head");
+  // The row is what is current, so its mark spans the rail as a layer's does.
+  const head = _el("div", `stack-rail-head${_pr === null ? " stack-rail-current" : ""}`);
   head.appendChild(_homeButton(open));
   const toggle = _el("button", "stack-rail-toggle", open ? "‹" : "›");
   toggle.title = open ? "Collapse the stack rail (s)" : "Expand the stack rail (s)";
@@ -250,7 +251,7 @@ function _renderRail(): void {
 /** The stack icon: the way to the stack page, carrying the guide's state. */
 function _homeButton(open: boolean): HTMLElement {
   const here = _pr === null;
-  const btn = _el("button", `stack-rail-home${here ? " stack-rail-current" : ""}`);
+  const btn = _el("button", "stack-rail-home");
   const state = _guideState();
   const label = _payload === null ? "Stack" : `Stack #${_payload.number}`;
   btn.title = `${label} — the stack's own page${state.note ? `\n${state.note}` : ""}`;
