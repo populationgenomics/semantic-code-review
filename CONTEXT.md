@@ -1008,9 +1008,23 @@ dropped; the reviewer's own never written), takes over the pending
 review as at start, records the state, and publishes `refreshed`; no
 tokens. Head moved: a run at the new head is mounted at the same prefix
 (`StackServer.replace_run`) and the old session's tabs get `moved` and
-reload; it is refused while the old head is still augmenting or the old
-session holds the reviewer's own comments (the 409 lists them as
-`blocking`). `scr review` has no refresh: its subject is the working
+reload; it is refused while the old head is still augmenting.
+
+The reviewer's own comments cross a moved head (ADR 0012).
+`carry.carry` copies the old store's drafts and pending-review comments
+into the new run's store before the session mounts, each with its
+`origin` (the line and the code around it). `placing.place` gives a
+comment a line when its line's text is unique in the file at the new
+head, or unique together with the lines around it; the comment then
+carries the *moved from line N* chip until edited. The rest are
+`unplaced`: not rendered in the diff, never sent, and Submit is refused
+while one exists. The palette (`viewer/assets/palette.ts`, a button at
+the end of the top bar) lists them with their original code; a card is
+placed by dragging it onto a line or with its form
+(`POST /comments/<id>/place`, `CommentStore.place`), and its unplaced
+replies go with it. A pending-review comment cannot be moved on GitHub:
+placing it leaves a withdrawn tombstone for the old comment and sends
+the comment again from its new line. `scr review` has no refresh: its subject is the working
 tree.
 
 Every page of a stack's server shows one subject, the stack or one

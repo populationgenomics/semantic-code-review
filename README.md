@@ -237,9 +237,13 @@ The three commands you'll actually use:
   on a PR, other people's new and edited comments, your pending review
   and whether it has merged, at no token cost; on the stack page, the
   layers, rewriting the guide only if the stack changed. A PR whose
-  head moved is reviewed again at the new head in the same tab, once
-  you have no drafts or pending comments on the old one; running
-  `scr pr` on it again does the same.
+  head moved is reviewed again at the new head in the same tab; running
+  `scr pr` on it again does the same. Your drafts and pending comments
+  go with it: one whose line still exists moves there, marked *moved
+  from line N*; the rest wait behind a **to place** button at the end
+  of the top bar, each with the code it was written on, to be dragged
+  onto a line (or placed by file and line number). Submit waits until
+  none are left.
   Returns at once with the viewer's URL and the run id, like
   `scr review`; the server keeps running until the tab has been closed
   for the idle period. Needs the `gh` CLI on `PATH` and authenticated.
